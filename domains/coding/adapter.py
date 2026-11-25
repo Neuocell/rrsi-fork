@@ -138,11 +138,19 @@ class CodingDomain(Domain):
     ]
 
     def __init__(self):
-        self._tasks = [x.strip() for x in (HERE / "data" / "tb21_tasks.txt")
-                       .read_text().splitlines() if x.strip()]
+        self._all_tasks = [x.strip() for x in (HERE / "data" / "tb21_tasks.txt")
+                           .read_text().splitlines() if x.strip()]
+        selected = [x.strip() for x in os.environ.get("RRSI_CODING_TASK_IDS", "").split(",")
+                    if x.strip()]
+        unknown = set(selected) - set(self._all_tasks)
+        if unknown:
+            raise ValueError(f"unknown Terminal-Bench tasks: {sorted(unknown)}")
+        if len(selected) != len(set(selected)):
+            raise ValueError("RRSI_CODING_TASK_IDS contains duplicate tasks")
+        self._tasks = selected or self._all_tasks
         self.critic_patterns = list(self.critic_patterns) + [
             (rf"(?<![\w-]){re.escape(n)}(?![\w-])", f"benchmark task name '{n}' in diff")
-            for n in self._tasks]
+            for n in self._all_tasks]
 
     # ---- task sets ---------------------------------------------------------
     def evolve_ids(self) -> list[str]:
@@ -177,11 +185,12 @@ class CodingDomain(Domain):
         script = root / "domains" / "coding" / "scripts" / "run_eval.sh"
         cmd = [str(script), job, dataset, str(k), str(CFG.get("concurrency", 10)),
                "--jobs-dir", str(jobs)]
-        if ids is not None and set(ids) != set(self._tasks):
+        if ids is not None and set(ids) != set(self._all_tasks):
             for t in ids:
                 cmd += ["-i", f"terminal-bench/{t}"]
         env = {**os.environ, "RRSI_CODING_ROOT": str(root / "domains" / "coding"),
-               "RRSI_CODING_VENV": str((HERE / ".venv").resolve()),
+               "RRSI_CODING_VENV": os.environ.get("RRSI_CODING_VENV",
+                                                  str((HERE / ".venv").resolve())),
                "MODEL": POLICY_MODEL}
         log = runs_dir / "logs" / f"{log_prefix or job}.log"
         log.parent.mkdir(parents=True, exist_ok=True)

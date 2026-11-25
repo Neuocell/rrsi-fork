@@ -17,6 +17,10 @@ For an OpenAI-compatible endpoint, set `OPENAI_API_KEY` and `OPENAI_BASE_URL`
 search prompts. This changes the frozen policy and search models, so the scores
 are not directly comparable to the paper's Claude Opus 4.8 results.
 
+For a small pilot, `RRSI_CODING_TASK_IDS` accepts comma-separated task IDs from
+`data/tb21_tasks.txt`. Use a separate checkout and `--runs` directory for a
+pilot so its smaller evolve set cannot be mixed with the 89-task experiment.
+
 ## Run
 
 ```bash
