@@ -22,6 +22,7 @@ requires-python = ">=3.10"
 dependencies = [
     # the search roles (proposer, analyst, critic) call Claude on Vertex AI
     "anthropic[vertex]>=0.40",
+    "openai>=1.0",
 ]
 
 [project.optional-dependencies]

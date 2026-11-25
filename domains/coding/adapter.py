@@ -54,6 +54,10 @@ import briefs                            # noqa: E402
 import render                            # noqa: E402
 
 CFG = json.loads((HERE / "rrsi.json").read_text())
+POLICY_MODEL = os.environ.get("RRSI_POLICY_MODEL", CFG.get(
+    "policy_model", "vertex_ai/gemini-3.5-flash"))
+POLICY_LABEL = os.environ.get("RRSI_POLICY_LABEL", CFG.get(
+    "policy_label", "the frozen policy"))
 PYBIN = os.environ.get("RRSI_CODING_PYTHON", str(HERE / ".venv" / "bin" / "python"))
 
 
@@ -107,7 +111,7 @@ class CodingDomain(Domain):
     name = "coding"
     harness_path = "../../third_party/harbor_terminus2"
     source_exts = {".py", ".txt", ".md", ".json", ".sh"}
-    briefs = {k: v.replace("{policy}", CFG.get("policy_label", "the frozen policy"))
+    briefs = {k: v.replace("{policy}", POLICY_LABEL)
               for k, v in {"analyst": briefs.ANALYST, "digester": briefs.DIGESTER,
                            "proposer": briefs.PROPOSER, "critic": briefs.CRITIC}.items()}
     critic_patterns = [
@@ -178,7 +182,7 @@ class CodingDomain(Domain):
                 cmd += ["-i", f"terminal-bench/{t}"]
         env = {**os.environ, "RRSI_CODING_ROOT": str(root / "domains" / "coding"),
                "RRSI_CODING_VENV": str((HERE / ".venv").resolve()),
-               "MODEL": CFG.get("policy_model", "vertex_ai/gemini-3.5-flash")}
+               "MODEL": POLICY_MODEL}
         log = runs_dir / "logs" / f"{log_prefix or job}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a") as lf:
@@ -259,7 +263,7 @@ class CodingDomain(Domain):
             return False, {"stage": "compile", "detail": (comp.stdout + comp.stderr)[-1500:]}
         code = ("from pathlib import Path\nfrom harbor_terminus2 import AgentHarness\n"
                 "a = AgentHarness(logs_dir=Path('/tmp/rrsi_ctor_check'), "
-                f"model_name='{CFG.get('policy_model', 'vertex_ai/gemini-3.5-flash')}')\n"
+                f"model_name='{POLICY_MODEL}')\n"
                 "assert AgentHarness.name() == 'rrsi-terminus2'\nprint('CTOR_OK')\n")
         ctor = subprocess.run([PYBIN, "-c", code], cwd=str(cdir), capture_output=True,
                               text=True, env={**os.environ, "PYTHONPATH": str(root / "third_party")})

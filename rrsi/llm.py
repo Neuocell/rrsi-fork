@@ -41,7 +41,7 @@ import re
 import threading
 import time
 
-MODEL = os.environ.get("RRSI_SEARCH_MODEL", "claude-opus-4-8")
+MODEL = "claude-opus-4-8"
 _PROJECTS = [
     {"project_id": p.strip(), "region": os.environ.get("RRSI_VERTEX_REGION", "global")}
     for p in os.environ.get("RRSI_VERTEX_PROJECTS", "").split(",")
@@ -69,6 +69,18 @@ def _client_for(idx: int):
         return c
 
 
+def _openai_client():
+    from openai import OpenAI
+    with _clients_lock:
+        if "openai" not in _clients:
+            _clients["openai"] = OpenAI(
+                api_key=os.environ["OPENAI_API_KEY"],
+                base_url=os.environ.get("OPENAI_BASE_URL") or
+                         os.environ.get("OPENAI_API_BASE"),
+            )
+        return _clients["openai"]
+
+
 def extract_json(text: str) -> str:
     t = text.strip()
     m = re.search(r"```(?:json)?\s*(.*?)```", t, re.S)
@@ -92,8 +104,30 @@ def extract_json(text: str) -> str:
 def generate(prompt: str, system: str | None = None, max_retries: int = 6,
              json_only: bool = False, model: str | None = None,
              max_tokens: int = MAX_TOKENS, cache_prefix: str | None = None) -> str:
-    mdl = model or MODEL
+    mdl = os.environ.get("RRSI_SEARCH_MODEL") or model or MODEL
     sys_prompt = (system or "") + (_JSON_SUFFIX if json_only else "")
+    if mdl.startswith("openai/"):
+        messages = []
+        if sys_prompt:
+            messages.append({"role": "system", "content": sys_prompt})
+        messages.append({"role": "user", "content":
+                         (cache_prefix + "\n\n" + prompt) if cache_prefix else prompt})
+        last_err: Exception | None = None
+        for attempt in range(max_retries):
+            try:
+                resp = _openai_client().chat.completions.create(
+                    model=mdl.removeprefix("openai/"), messages=messages,
+                    max_tokens=max_tokens,
+                )
+                result = resp.choices[0].message.content
+                if result:
+                    return extract_json(result) if json_only else result
+                last_err = RuntimeError("empty response")
+            except Exception as e:
+                last_err = e
+            if attempt + 1 < max_retries:
+                time.sleep(min(2 ** attempt, 30))
+        raise RuntimeError(f"generate failed after {max_retries} tries: {last_err}")
     content = ([{"type": "text", "text": cache_prefix,
                  "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": prompt}] if cache_prefix else prompt)

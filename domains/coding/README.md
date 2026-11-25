@@ -11,6 +11,12 @@
 * harbor: `python3 -m venv domains/coding/.venv && domains/coding/.venv/bin/pip install "harbor>=0.18"` (or point `RRSI_CODING_PYTHON` / `RRSI_CODING_VENV` at an existing environment). harbor pulls `terminal-bench/terminal-bench-2-1` and `swe-bench/swe-bench-verified` from its registry on first use.
 * `VERTEXAI_PROJECT` / `VERTEXAI_LOCATION` for the policy model (`policy_model` in `rrsi.json`, a LiteLLM model string).
 
+For an OpenAI-compatible endpoint, set `OPENAI_API_KEY` and `OPENAI_BASE_URL`
+(including `/v1`), then set `RRSI_POLICY_MODEL=openai/<model>` and
+`RRSI_SEARCH_MODEL=openai/<model>`. `RRSI_POLICY_LABEL` can name the model in
+search prompts. This changes the frozen policy and search models, so the scores
+are not directly comparable to the paper's Claude Opus 4.8 results.
+
 ## Run
 
 ```bash

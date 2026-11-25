@@ -1,2 +1,5 @@
 #!/bin/sh
+if [ -w /var/run/docker.sock ]; then
+  exec /usr/bin/docker "$@"
+fi
 exec sudo -E -n /usr/bin/docker "$@"
