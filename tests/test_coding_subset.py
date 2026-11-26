@@ -1,6 +1,9 @@
 """A pilot must pass its explicit task subset through to Harbor."""
 
+import json
 from types import SimpleNamespace
+
+import pytest
 
 from domains.coding import adapter
 
@@ -19,3 +22,43 @@ def test_coding_subset_filters_harbor(monkeypatch, tmp_path):
     assert cmd[-4:] == ["-i", "terminal-bench/fix-git", "-i",
                         "terminal-bench/extract-elf"]
     assert kwargs["env"]["MODEL"] == adapter.POLICY_MODEL
+
+
+def test_cancelled_job_resumes_without_losing_completed_trials(monkeypatch, tmp_path):
+    monkeypatch.setenv("RRSI_CODING_TASK_IDS", "fix-git,extract-elf")
+    domain = adapter.CodingDomain()
+    job_dir = tmp_path / "runs" / "jobs" / "base"
+    job_dir.mkdir(parents=True)
+    (job_dir / "config.json").write_text(json.dumps({
+        "n_attempts": 1,
+        "datasets": [{"name": adapter.CFG["dataset"],
+                      "task_names": ["terminal-bench/fix-git",
+                                     "terminal-bench/extract-elf"]}],
+        "agents": [{"model_name": adapter.POLICY_MODEL}],
+    }))
+    (job_dir / "result.json").write_text("{}")
+    completed = job_dir / "fix-git__done"
+    completed.mkdir()
+    (completed / "result.json").write_text(json.dumps({"task_name": "terminal-bench/fix-git"}))
+    cancelled = job_dir / "extract-elf__cancelled"
+    cancelled.mkdir()
+    (cancelled / "result.json").write_text(json.dumps({
+        "task_name": "terminal-bench/extract-elf",
+        "exception_info": {"exception_type": "CancelledError", "exception_message": ""},
+    }))
+    calls = []
+    monkeypatch.setattr(adapter.subprocess, "run", lambda cmd, **kwargs:
+                        (calls.append(cmd) or SimpleNamespace(returncode=0)))
+
+    domain.run(tmp_path, tmp_path / "runs", "base", domain.evolve_ids(), 1)
+
+    assert "--resume" in calls[0]
+    filter_arg = calls[0].index("--filter-error-type")
+    assert calls[0][filter_arg + 1] == "CancelledError"
+    assert completed.exists() and cancelled.exists()
+    assert adapter.infra_failure(json.loads((cancelled / "result.json").read_text()))
+    assert not adapter.infra_failure({"exception_info": {
+        "exception_type": "AgentTimeoutError", "exception_message": "agent timed out"}})
+
+    with pytest.raises(RuntimeError, match="different saved model"):
+        domain.run(tmp_path, tmp_path / "runs", "base", domain.evolve_ids(), 2)

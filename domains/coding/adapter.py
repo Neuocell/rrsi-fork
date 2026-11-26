@@ -96,7 +96,7 @@ def infra_failure(result: dict) -> bool:
         typ, msg = "", str(e)
     if typ in ("AgentTimeoutError", "VerifierTimeoutError"):
         return False
-    return bool(_INFRA_EXC.search(msg)) or typ in ("RuntimeError", "OSError")
+    return bool(_INFRA_EXC.search(msg)) or typ in ("CancelledError", "RuntimeError", "OSError")
 
 
 def _tokens(result: dict) -> int | None:
@@ -168,23 +168,61 @@ class CodingDomain(Domain):
         jobs = runs_dir / "jobs"
         jobs.mkdir(parents=True, exist_ok=True)
         jdir = jobs / job
+        resume = False
+        retry_types = set()
         if jdir.exists():
-            n_have = sum(1 for rj in jdir.glob("*/result.json")
-                         if not infra_failure(_load_result(rj.parent) or {}))
+            n_have = 0
+            for rj in jdir.glob("*/result.json"):
+                result = _load_result(rj.parent)
+                if result is None:
+                    continue
+                if infra_failure(result):
+                    exc = result.get("exception_info") or {}
+                    if isinstance(exc, dict) and exc.get("exception_type"):
+                        retry_types.add(str(exc["exception_type"]))
+                else:
+                    n_have += 1
             n_want = len(ids if ids is not None else self._tasks) * k
             if n_have >= n_want:
                 print(f"[coding] job {job} already complete ({n_have} trials); not re-running",
                       flush=True)
                 return
-            # harbor cannot resume a job; a partial dir (killed run, or an earlier
-            # candidate under the same name) would be scored as mostly-missing.
-            stale = jdir.with_name(f"{job}.stale.{int(time.time())}")
-            jdir.rename(stale)
-            print(f"[coding] job {job} was incomplete ({n_have}/{n_want} trials); moved to "
-                  f"{stale.name} and re-running from scratch", flush=True)
+            saved_config = None
+            if (jdir / "config.json").exists() and (jdir / "result.json").exists():
+                try:
+                    saved_config = json.loads((jdir / "config.json").read_text())
+                except json.JSONDecodeError:
+                    pass
+            if saved_config is not None:
+                datasets = saved_config.get("datasets") or []
+                agents = saved_config.get("agents") or []
+                selected = (set(ids) if ids is not None else set(self._all_tasks))
+                expected_names = (set() if selected == set(self._all_tasks) else
+                                  {f"terminal-bench/{t}" for t in selected})
+                same_config = (
+                    saved_config.get("n_attempts") == k
+                    and len(datasets) == 1 and datasets[0].get("name") == dataset
+                    and set(datasets[0].get("task_names") or []) == expected_names
+                    and len(agents) == 1 and agents[0].get("model_name") == POLICY_MODEL
+                )
+                if not same_config:
+                    raise RuntimeError(f"job {job} has different saved model, dataset, "
+                                       "task set or k; use a new job/runs directory")
+                resume = True
+                print(f"[coding] resuming job {job} ({n_have}/{n_want} valid trials)",
+                      flush=True)
+            else:
+                stale = jdir.with_name(f"{job}.stale.{int(time.time())}")
+                jdir.rename(stale)
+                print(f"[coding] job {job} has no resumable Harbor state; moved to "
+                      f"{stale.name} and re-running", flush=True)
         script = root / "domains" / "coding" / "scripts" / "run_eval.sh"
         cmd = [str(script), job, dataset, str(k), str(CFG.get("concurrency", 10)),
                "--jobs-dir", str(jobs)]
+        if resume:
+            cmd.append("--resume")
+            for typ in sorted(retry_types):
+                cmd += ["--filter-error-type", typ]
         if ids is not None and set(ids) != set(self._all_tasks):
             for t in ids:
                 cmd += ["-i", f"terminal-bench/{t}"]

@@ -7,8 +7,8 @@
 
 ## Setup
 
-* Docker. The harness drives each task's container through a tmux session; `bin/docker` wraps `sudo -E docker`, edit it if your user is in the `docker` group.
-* harbor: `python3 -m venv domains/coding/.venv && domains/coding/.venv/bin/pip install "harbor>=0.18"` (or point `RRSI_CODING_PYTHON` / `RRSI_CODING_VENV` at an existing environment). harbor pulls `terminal-bench/terminal-bench-2-1` and `swe-bench/swe-bench-verified` from its registry on first use.
+* Docker. The harness drives each task's container through a tmux session; `bin/docker` uses socket access when available and falls back to passwordless sudo.
+* harbor: `python3 -m venv domains/coding/.venv && domains/coding/.venv/bin/pip install "harbor>=0.27"` (or point `RRSI_CODING_PYTHON` / `RRSI_CODING_VENV` at an existing environment). harbor pulls `terminal-bench/terminal-bench-2-1` and `swe-bench/swe-bench-verified` from its registry on first use.
 * `VERTEXAI_PROJECT` / `VERTEXAI_LOCATION` for the policy model (`policy_model` in `rrsi.json`, a LiteLLM model string).
 
 For an OpenAI-compatible endpoint, set `OPENAI_API_KEY` and `OPENAI_BASE_URL`
@@ -31,3 +31,9 @@ bash domains/coding/scripts/swe_eval.sh      # OOD: H_0 and the incumbent on SWE
 ```
 
 One harbor job per evaluation: `runs/coding/jobs/<job>/<task>__<hash>/` holds the trajectory, the terminal recording and the verifier result. A task whose container never came up is an infrastructure failure, not a harness failure: the round is marked invalid and re-measured once. After killing a run, `scripts/cleanup_docker.sh` removes leftover task containers and compose networks; leftover networks exhaust Docker's address pool and every later evaluation fails.
+
+An interrupted job resumes with Harbor 0.27, preserving completed trials and
+retrying cancelled or infrastructure-failed trials. Keep the same model and
+dataset settings when resuming. The cleanup script matches all Harbor task
+containers on the host, so on shared Docker daemons remove only containers
+owned by this job.

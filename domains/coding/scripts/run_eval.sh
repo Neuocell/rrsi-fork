@@ -28,14 +28,18 @@ shift $(( $# > 4 ? 4 : $# ))
 
 JOBS_DIR="$REPO/runs/jobs"
 EXTRA=()
+RESUME=false
+FILTER_ERROR_TYPES=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --jobs-dir) JOBS_DIR="$2"; shift 2;;
+    --resume) RESUME=true; shift;;
+    --filter-error-type) FILTER_ERROR_TYPES+=(--filter-error-type "$2"); shift 2;;
     *) EXTRA+=("$1"); shift;;
   esac
 done
 
-export PATH="$REPO/bin:$PATH"            # docker -> sudo -E docker shim
+export PATH="$REPO/bin:$PATH"            # docker permission shim
 export PYTHONPATH="$(cd "$REPO/../.." && pwd)/third_party"   # so --agent harbor_terminus2:AgentHarness resolves
 MODEL="${MODEL:-vertex_ai/gemini-3.5-flash}"
 if [[ "$MODEL" == vertex_ai/* ]]; then
@@ -43,6 +47,11 @@ if [[ "$MODEL" == vertex_ai/* ]]; then
   export VERTEXAI_LOCATION="${VERTEXAI_LOCATION:-global}"
 fi
 VENV="${RRSI_CODING_VENV:-$REPO/.venv}"
+
+if "$RESUME"; then
+  exec "$VENV/bin/harbor" job resume --job-path "$JOBS_DIR/$JOB_NAME" \
+    "${FILTER_ERROR_TYPES[@]}"
+fi
 
 exec "$VENV/bin/harbor" run \
   -d "$DATASET" \
