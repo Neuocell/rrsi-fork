@@ -57,6 +57,9 @@ def test_cancelled_job_resumes_without_losing_completed_trials(monkeypatch, tmp_
     assert calls[0][filter_arg + 1] == "CancelledError"
     assert completed.exists() and cancelled.exists()
     assert adapter.infra_failure(json.loads((cancelled / "result.json").read_text()))
+    assert adapter.infra_failure({"exception_info": {
+        "exception_type": "EnvironmentStartTimeoutError",
+        "exception_message": "Environment start timed out after 600.0 seconds"}})
     assert not adapter.infra_failure({"exception_info": {
         "exception_type": "AgentTimeoutError", "exception_message": "agent timed out"}})
 

@@ -12,13 +12,40 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Clean up after a KILLED harbor evaluation. Force-removing the task containers alone
-# leaves their compose networks behind; after ~20 of those docker reports "all
-# predefined address pools have been fully subnetted" and EVERY later compose up
-# fails, which scores as a total collapse of the next evaluation. Always prune.
-set -u
-D="$(dirname "$0")/../bin/docker"
-n=0; for c in $($D ps -aq --filter 'name=__env'); do $D rm -f "$c" >/dev/null 2>&1 && n=$((n+1)); done
-echo "removed $n harbor task containers"
-$D network prune -f | tail -1
-echo "networks left: $($D network ls -q | wc -l)"
+# Clean up stopped Docker resources belonging to one Harbor job.
+set -euo pipefail
+
+JOB_DIR="${1:?usage: cleanup_docker.sh <harbor-job-dir>}"
+if [[ ! -d "$JOB_DIR" || ! -f "$JOB_DIR/config.json" ]]; then
+  echo "expected a Harbor job directory with config.json: $JOB_DIR" >&2
+  exit 2
+fi
+
+DOCKER="$(dirname "$0")/../bin/docker"
+removed_containers=0
+removed_networks=0
+for trial_dir in "$JOB_DIR"/*__*; do
+  [[ -d "$trial_dir" ]] || continue
+  trial="${trial_dir##*/}"
+  project="${trial,,}__env"
+
+  while IFS= read -r container; do
+    [[ -n "$container" ]] || continue
+    status="$($DOCKER inspect --format '{{.State.Status}}' "$container")"
+    if [[ "$status" == exited || "$status" == dead || "$status" == created ]]; then
+      "$DOCKER" rm "$container" >/dev/null
+      removed_containers=$((removed_containers + 1))
+    fi
+  done < <("$DOCKER" ps -aq --filter "label=com.docker.compose.project=$project")
+
+  while IFS= read -r network; do
+    [[ -n "$network" ]] || continue
+    attached="$($DOCKER network inspect --format '{{len .Containers}}' "$network")"
+    if [[ "$attached" == 0 ]]; then
+      "$DOCKER" network rm "$network" >/dev/null
+      removed_networks=$((removed_networks + 1))
+    fi
+  done < <("$DOCKER" network ls -q --filter "label=com.docker.compose.project=$project")
+done
+
+echo "removed $removed_containers stopped containers and $removed_networks empty networks from $JOB_DIR"

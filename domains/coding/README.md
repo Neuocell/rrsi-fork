@@ -30,10 +30,10 @@ python3 rrsi.py --domain coding run          # T=20 rounds, 2 candidates per rou
 bash domains/coding/scripts/swe_eval.sh      # OOD: H_0 and the incumbent on SWE-bench Verified, then scripts/swe_summary.py
 ```
 
-One harbor job per evaluation: `runs/coding/jobs/<job>/<task>__<hash>/` holds the trajectory, the terminal recording and the verifier result. A task whose container never came up is an infrastructure failure, not a harness failure: the round is marked invalid and re-measured once. After killing a run, `scripts/cleanup_docker.sh` removes leftover task containers and compose networks; leftover networks exhaust Docker's address pool and every later evaluation fails.
+One harbor job per evaluation: `runs/coding/jobs/<job>/<task>__<hash>/` holds the trajectory, the terminal recording and the verifier result. A task whose container never came up is an infrastructure failure, not a harness failure: the round is marked invalid and re-measured once. Stale Compose networks can exhaust Docker's address pool. Clean up stopped resources for a specific job with `bash domains/coding/scripts/cleanup_docker.sh runs/coding/jobs/<job>`.
 
 An interrupted job resumes with Harbor 0.27, preserving completed trials and
 retrying cancelled or infrastructure-failed trials. Keep the same model and
-dataset settings when resuming. The cleanup script matches all Harbor task
-containers on the host, so on shared Docker daemons remove only containers
-owned by this job.
+dataset settings when resuming. The cleanup script uses the job's trial directories
+to identify Compose projects, and removes only stopped containers and empty networks
+from those projects. Running containers remain in place.
