@@ -48,6 +48,16 @@ if [[ "$MODEL" == vertex_ai/* ]]; then
 fi
 VENV="${RRSI_CODING_VENV:-$REPO/.venv}"
 
+# The verifier installs uv and managed Python at runtime. Route those public
+# release archives through Astral's mirror when GitHub releases are unreachable.
+VERIFIER_ENV=(
+  --verifier-env 'UV_DOWNLOAD_URL=https://releases.astral.sh/github/uv/releases/download/0.9.5'
+  --verifier-env 'UV_PYTHON_INSTALL_MIRROR=https://releases.astral.sh/github/python-build-standalone/releases/download'
+)
+
+# Keep the guard attached to this Harbor PID across exec, including fresh jobs.
+"$REPO/scripts/guard_disk.sh" "$JOBS_DIR/$JOB_NAME" 12 20 "$$" &
+
 if "$RESUME"; then
   exec "$VENV/bin/harbor" job resume --job-path "$JOBS_DIR/$JOB_NAME" \
     "${FILTER_ERROR_TYPES[@]}"
@@ -58,6 +68,7 @@ exec "$VENV/bin/harbor" run \
   --agent harbor_terminus2:AgentHarness \
   -m "$MODEL" \
   --agent-kwarg 'llm_kwargs={"num_retries": 10}' \
+  "${VERIFIER_ENV[@]}" \
   -k "$N_ATTEMPTS" \
   -n "$N_CONCURRENT" \
   --jobs-dir "$JOBS_DIR" \

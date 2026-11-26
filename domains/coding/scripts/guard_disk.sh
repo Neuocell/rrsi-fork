@@ -16,9 +16,17 @@
 # Guard a long-running Harbor job on a shared Docker host.
 set -euo pipefail
 
-JOB_DIR="$(realpath "${1:?usage: guard_disk.sh <harbor-job-dir> [min-free-gb] [reclaim-gb]}")"
+JOB_DIR="$(realpath -m "${1:?usage: guard_disk.sh <harbor-job-dir> [min-free-gb] [reclaim-gb] [harbor-pid]}")"
 MIN_FREE_GB="${2:-12}"
 RECLAIM_GB="${3:-20}"
+HARBOR_PID="${4:-}"
+if [[ -n "$HARBOR_PID" ]]; then
+  [[ "$HARBOR_PID" =~ ^[0-9]+$ ]] || exit 2
+  until [[ -f "$JOB_DIR/config.json" ]]; do
+    kill -0 "$HARBOR_PID" 2>/dev/null || exit 0
+    sleep 2
+  done
+fi
 if [[ ! -f "$JOB_DIR/config.json" || ! "$MIN_FREE_GB" =~ ^[0-9]+$ ||
       ! "$RECLAIM_GB" =~ ^[0-9]+$ || "$MIN_FREE_GB" -ge "$RECLAIM_GB" ]]; then
   echo "expected a Harbor job and numeric thresholds with min-free-gb < reclaim-gb" >&2
@@ -30,9 +38,28 @@ min_bytes=$((MIN_FREE_GB * 1024 * 1024 * 1024))
 reclaim_bytes=$((RECLAIM_GB * 1024 * 1024 * 1024))
 
 job_pid() {
+  if [[ -n "$HARBOR_PID" ]]; then
+    local args
+    args="$(ps -p "$HARBOR_PID" -o args= 2>/dev/null)"
+    if [[ "$args" == *"harbor job resume --job-path $JOB_DIR"* ]] ||
+       { [[ "$args" == *"harbor run "* ]] &&
+         [[ "$args" == *"--jobs-dir ${JOB_DIR%/*}"* ]] &&
+         [[ "$args" == *"--job-name ${JOB_DIR##*/}"* ]]; }; then
+      printf '%s\n' "$HARBOR_PID"
+    fi
+    return
+  fi
   ps -eo pid=,args= | awk -v job="$JOB_DIR" \
     'index($0, "harbor job resume --job-path " job) { print $1; exit }'
 }
+
+if [[ -n "$HARBOR_PID" ]]; then
+  for _ in {1..30}; do
+    [[ -n "$(job_pid)" ]] && break
+    kill -0 "$HARBOR_PID" 2>/dev/null || exit 0
+    sleep 1
+  done
+fi
 
 available_bytes() {
   df -B1 --output=avail /var/lib/docker | tail -n 1
