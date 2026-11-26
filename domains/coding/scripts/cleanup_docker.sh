@@ -21,11 +21,12 @@ if [[ ! -d "$JOB_DIR" || ! -f "$JOB_DIR/config.json" ]]; then
   exit 2
 fi
 
-DOCKER="$(dirname "$0")/../bin/docker"
+DOCKER="${RRSI_DOCKER_BIN:-$(dirname "$0")/../bin/docker}"
 removed_containers=0
 removed_networks=0
 for trial_dir in "$JOB_DIR"/*__*; do
-  [[ -d "$trial_dir" ]] || continue
+  # An empty network can still belong to a trial whose container is starting.
+  [[ -f "$trial_dir/result.json" ]] || continue
   trial="${trial_dir##*/}"
   project="${trial,,}__env"
 

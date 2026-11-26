@@ -35,5 +35,6 @@ One harbor job per evaluation: `runs/coding/jobs/<job>/<task>__<hash>/` holds th
 An interrupted job resumes with Harbor 0.27, preserving completed trials and
 retrying cancelled or infrastructure-failed trials. Keep the same model and
 dataset settings when resuming. The cleanup script uses the job's trial directories
-to identify Compose projects, and removes only stopped containers and empty networks
-from those projects. Running containers remain in place.
+to identify finished Compose projects, and removes only non-running containers and
+empty networks from trials with a `result.json`. Running and starting trials remain
+in place.

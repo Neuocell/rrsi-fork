@@ -1,7 +1,10 @@
 """A pilot must pass its explicit task subset through to Harbor."""
 
 import json
+import os
+import subprocess
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
@@ -65,3 +68,35 @@ def test_cancelled_job_resumes_without_losing_completed_trials(monkeypatch, tmp_
 
     with pytest.raises(RuntimeError, match="different saved model"):
         domain.run(tmp_path, tmp_path / "runs", "base", domain.evolve_ids(), 2)
+
+
+def test_docker_cleanup_skips_trials_still_starting(tmp_path):
+    job_dir = tmp_path / "base"
+    job_dir.mkdir()
+    (job_dir / "config.json").write_text("{}")
+    finished = job_dir / "finished__AbC123"
+    finished.mkdir()
+    (finished / "result.json").write_text("{}")
+    (job_dir / "starting__DeF456").mkdir()
+    calls = tmp_path / "docker-calls"
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/bash\n"
+                      "printf '%s\\n' \"$*\" >> \"$DOCKER_CALLS\"\n"
+                      "case \"$1 $2\" in\n"
+                      "  'ps -aq') echo container-id ;;\n"
+                      "  'inspect --format') echo created ;;\n"
+                      "  'network ls') echo network-id ;;\n"
+                      "  'network inspect') echo 0 ;;\n"
+                      "esac\n")
+    docker.chmod(0o755)
+    script = Path(adapter.HERE / "scripts" / "cleanup_docker.sh")
+
+    subprocess.run(["bash", str(script), str(job_dir)], check=True,
+                   env={**os.environ, "RRSI_DOCKER_BIN": str(docker),
+                        "DOCKER_CALLS": str(calls)}, capture_output=True)
+
+    observed = calls.read_text()
+    assert "finished__abc123__env" in observed
+    assert "starting__def456__env" not in observed
+    assert "rm container-id" in observed
+    assert "network rm network-id" in observed
