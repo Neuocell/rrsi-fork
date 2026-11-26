@@ -24,7 +24,7 @@
  "policy_label": "Claude Opus 4.8",
  "dataset": "terminal-bench/terminal-bench-2-1",
  "ood_dataset": "swe-bench/swe-bench-verified",
- "concurrency": 10,
+ "concurrency": 4,
  "smoke_tasks": [
   "extract-elf",
   "fix-git"
