@@ -86,8 +86,13 @@ reclaim_finished_images() {
     done < <("$DOCKER" image ls --format '{{.Repository}}:{{.Tag}}' \
                        --filter "reference=alexgshaw/$task:*")
   done < <(jq -r 'select(.task_name) | .task_name | split("/")[-1]' \
-               "$JOB_DIR"/*/result.json | sort | uniq -c | awk '$1 >= 2 {print $2}')
+               "$JOB_DIR"/*/result.json | sort -u)
 }
+
+if [[ "${RRSI_GUARD_RECLAIM_ONCE:-0}" == 1 ]]; then
+  reclaim_finished_images
+  exit 0
+fi
 
 while pid="$(job_pid)" && [[ -n "$pid" ]]; do
   free_bytes="$(available_bytes)"

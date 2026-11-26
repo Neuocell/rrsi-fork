@@ -41,6 +41,7 @@ in place.
 
 For long runs on a shared Docker host, `scripts/guard_disk.sh <job-dir>` checks
 `/var/lib/docker` every 30 seconds. Below 20 GiB free it removes only unreferenced
-`alexgshaw/<task>` images whose two trials have finished. Below 12 GiB it interrupts
+`alexgshaw/<task>` images with a finished trial and no active trial directory;
+later attempts may pull the image again. Below 12 GiB it interrupts
 that Harbor job and records the action in `<job-dir>/disk-guard.log`; resume after
 making space. The guard does not run Docker's global prune commands.
