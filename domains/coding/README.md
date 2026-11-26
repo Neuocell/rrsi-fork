@@ -38,3 +38,9 @@ dataset settings when resuming. The cleanup script uses the job's trial director
 to identify finished Compose projects, and removes only non-running containers and
 empty networks from trials with a `result.json`. Running and starting trials remain
 in place.
+
+For long runs on a shared Docker host, `scripts/guard_disk.sh <job-dir>` checks
+`/var/lib/docker` every 30 seconds. Below 20 GiB free it removes only unreferenced
+`alexgshaw/<task>` images whose two trials have finished. Below 12 GiB it interrupts
+that Harbor job and records the action in `<job-dir>/disk-guard.log`; resume after
+making space. The guard does not run Docker's global prune commands.
