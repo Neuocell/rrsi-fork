@@ -48,12 +48,12 @@ if [[ "$MODEL" == vertex_ai/* ]]; then
 fi
 VENV="${RRSI_CODING_VENV:-$REPO/.venv}"
 
-# Verifiers install uv and managed Python at runtime. Use reachable release
-# mirrors and CPU PyTorch wheels to bound download size on this GPU-free host.
+# Verifiers install uv and managed Python at runtime. uv 0.13 selects CPU
+# PyTorch wheels without routing unrelated packages through PyTorch's index.
 VERIFIER_ENV=(
-  --verifier-env 'UV_DOWNLOAD_URL=https://releases.astral.sh/github/uv/releases/download/0.9.5'
+  --verifier-env 'UV_DOWNLOAD_URL=https://releases.astral.sh/github/uv/releases/download/0.13.0'
   --verifier-env 'UV_PYTHON_INSTALL_MIRROR=https://releases.astral.sh/github/python-build-standalone/releases/download'
-  --verifier-env 'UV_INDEX=https://download.pytorch.org/whl/cpu'
+  --verifier-env 'UV_TORCH_BACKEND=cpu'
   --verifier-env 'UV_HTTP_TIMEOUT=120'
   --verifier-env 'UV_HTTP_RETRIES=5'
   --verifier-env 'UV_CONCURRENT_DOWNLOADS=4'

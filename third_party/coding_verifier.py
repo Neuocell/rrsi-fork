@@ -9,11 +9,13 @@ from harbor.verifier.verifier import Verifier
 class CodingVerifier(Verifier):
     @override
     async def verify(self) -> VerifierResult:
-        if self.task.short_name == "train-fasttext":
+        if self.task.short_name in {"train-fasttext", "extract-moves-from-video"}:
             result = await self.environment.exec(
                 command=(
-                    "timeout 120 sh -c 'while lslocks -no PATH 2>/dev/null "
-                    "| grep -qx /var/lib/dpkg/lock-frontend; do sleep 2; done'"
+                    "timeout 180 sh -c 'inode=$(stat -Lc %i "
+                    "/var/lib/dpkg/lock-frontend) || exit 0; "
+                    "while grep -Eq \":[[:xdigit:]]+:${inode}[[:space:]]\" "
+                    "/proc/locks; do sleep 2; done'"
                 ),
                 user="root",
             )
