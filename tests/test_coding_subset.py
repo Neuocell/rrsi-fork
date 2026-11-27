@@ -70,6 +70,17 @@ def test_cancelled_job_resumes_without_losing_completed_trials(monkeypatch, tmp_
         domain.run(tmp_path, tmp_path / "runs", "base", domain.evolve_ids(), 2)
 
 
+def test_agent_dpkg_lock_is_terminal_zero_not_infrastructure():
+    assert not adapter.infra_failure({"exception_info": {
+        "exception_type": "RuntimeError",
+        "exception_message": "dpkg lock remained occupied before verification",
+    }})
+    assert adapter.infra_failure({"exception_info": {
+        "exception_type": "RuntimeError",
+        "exception_message": "Docker compose image pull failed",
+    }})
+
+
 def test_docker_cleanup_skips_trials_still_starting(tmp_path):
     job_dir = tmp_path / "base"
     job_dir.mkdir()

@@ -96,6 +96,8 @@ def infra_failure(result: dict) -> bool:
         typ, msg = "", str(e)
     if typ in ("AgentTimeoutError", "VerifierTimeoutError"):
         return False
+    if typ == "RuntimeError" and msg == "dpkg lock remained occupied before verification":
+        return False
     return bool(_INFRA_EXC.search(msg)) or typ in (
         "CancelledError", "EnvironmentStartTimeoutError", "RuntimeError", "OSError")
 
