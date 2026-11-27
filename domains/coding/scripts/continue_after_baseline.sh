@@ -25,10 +25,15 @@ from pathlib import Path
 job = Path(sys.argv[1])
 expected = json.loads((job / "eval.json").read_text())["n_expected"]
 trials = list(job.glob("*/result.json"))
+manifest = job / "assembly_manifest.json"
+terminal_zero = set(json.loads(manifest.read_text()).get("terminal_zero_trials", [])) \
+    if manifest.exists() else set()
 bad = []
 for path in trials:
     result = json.loads(path.read_text())
     reward = ((result.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+    if path.parent.name in terminal_zero and reward in (None, 0):
+        continue
     if reward is None:
         bad.append(path.parent.name)
         continue
@@ -40,7 +45,8 @@ for path in trials:
             bad.append(path.parent.name)
 
 limit = max(2, len(trials) // 20)
-print(f"verifier health: {len(trials)} trials, {len(bad)} ungraded/setup failures "
+print(f"verifier health: {len(trials)} trials, {len(terminal_zero)} adjudicated zeros, "
+      f"{len(bad)} ungraded/setup failures "
       f"(limit {limit})", flush=True)
 if len(trials) != expected or len(bad) > limit:
     raise SystemExit("baseline verifier health check failed; round 0 not started")
