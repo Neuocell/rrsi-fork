@@ -241,7 +241,8 @@ def propose(domain, harness_dir: Path, report: dict, history_rows: list,
             reserved_slot: bool, prune_set: list, traces: dict | None = None,
             per_task: dict | None = None, findings: list | None = None,
             scoreboard: list | None = None, variant_brief: str = "",
-            repair_brief: dict | None = None, model: str | None = None) -> dict:
+            repair_brief: dict | None = None, model: str | None = None,
+            sim_context: str = "", meta_guidance: str = "") -> dict:
     """Run the proposer agent for one candidate variant. Edits files in place
     under harness_dir. Returns {status, edits, summary, n_edits, log}."""
     ws = Workspace(harness_dir, domain.source_exts)
@@ -263,6 +264,8 @@ def propose(domain, harness_dir: Path, report: dict, history_rows: list,
                   if prune_set else "(none)")
     context = "\n\n".join([
         *(["=== THIS VARIANT'S BRIEF ===", variant_brief] if variant_brief else []),
+        *(["=== SELF-IMPROVEMENT MEMORY (SIM: component yields, refuted antipatterns DO NOT REPEAT, contrastive evidence) ===", sim_context] if sim_context else []),
+        *(["=== EVOLVED META-GUIDANCE (from Outer-Loop Meta-Evolver) ===", meta_guidance] if meta_guidance else []),
         "=== EDIT HISTORY L_t (every measured edit: component, hypothesis, "
         "Delta S, Delta C, accepted). A rejected mechanism is negative evidence; "
         "do not redraw it unchanged. An accepted one carries the gain it "

@@ -49,21 +49,37 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import gitops as G
+from .adaptive_eval import (
+    TaskStats,
+    anchored_diff_estimate,
+    diff_similarity,
+    select_stage1_subset,
+)
 from .analyst import analyze, load_digests
 from .calibrate import calibrate as _calibrate, write as _write_cal
+from .challenger import generate_negative_trap, probe_patch_on_trap
 from .components import normalize
 from .config import RRSIConfig
-from .critic import review
-from .evaluate import EvalResult, evaluate
+from .critic import review, review_calibrated
+from .evaluate import EvalResult, aggregate, evaluate
 from .history import History, exploration, stall_flag
+from .meta_evolve import (
+    build_portfolio_slots,
+    load_meta_metrics,
+    meta_reflect,
+    record_meta_metrics,
+)
 from .propose import propose
 from .schedule import edit_budget
 from .selection import Candidate, select_round
+from .sim import SIMStore, mine_contrastive
 
 VARIANT_LABELS = "ABCDEFGH"
 
@@ -75,7 +91,8 @@ def log(domain: str, msg: str) -> None:
 class Run:
     """Paths, state and git plumbing of one domain's evolution."""
 
-    def __init__(self, domain, cfg: RRSIConfig, repo: Path, runs_root: Path):
+    def __init__(self, domain, cfg: RRSIConfig, repo: Path, runs_root: Path,
+                 branch: str | None = None):
         self.domain, self.cfg, self.repo = domain, cfg, Path(repo)
         self.runs = Path(runs_root) / domain.name
         self.jobs = self.runs / "jobs"
@@ -85,7 +102,14 @@ class Run:
         self.global_analysis = self.runs / "global_analysis.json"
         self.attribution_path = self.runs / "attribution.jsonl"
         self.history = History(self.runs / "history.jsonl")
-        self.branch = f"evolve/{domain.name}"
+        self.sim = SIMStore(self.runs / "sim_store.json")
+        self.task_stats = TaskStats(self.runs / "task_stats.json")
+        self.meta_metrics_path = self.runs / "meta_metrics.jsonl"
+        self.meta_guidance_path = self.runs / "meta_guidance.md"
+        self.meta_state_path = self.runs / "meta_state.json"
+        self.branch = branch or f"evolve/{domain.name}"
+        self._branch_prefix = self.branch.replace("/", "_")
+        self._git_lock = threading.Lock()
         self.harness_rel = os.path.normpath(f"domains/{domain.name}/{domain.harness_path}")
         for d in (self.runs, self.jobs, self.wt_root, self.runs / "logs"):
             d.mkdir(parents=True, exist_ok=True)
@@ -229,6 +253,8 @@ class Run:
 
     # -------------------------------------------------------------- round --
     def round(self, t: int, dry_run: bool = False) -> None:
+        if self.cfg.v2_enabled:
+            return self._round_v2(t, dry_run=dry_run)
         d, cfg = self.domain, self.cfg
         fr = self.frontier()
         inc = fr["incumbent"]
@@ -451,11 +477,13 @@ class Run:
 
     # ------------------------------------------------------------ helpers --
     def _draft(self, t, vid, rdir, report, digests, traces, inc_ev, budget, explore,
-               reserved, prune, hist_rows, skill_md, patterns_md) -> Candidate:
+               reserved, prune, hist_rows, skill_md, patterns_md,
+               slot_brief: str = "", sim_context: str = "", meta_guidance: str = "",
+               fast_smoke_only: bool = False) -> Candidate:
         d, cfg = self.domain, self.cfg
         vdir = rdir / vid
         vdir.mkdir(exist_ok=True)
-        branch = f"{d.name}/r{t}{vid}"
+        branch = f"{self._branch_prefix}/r{t}{vid}"
         wt = self.wt_root / f"r{t}{vid}"
         prep_path = vdir / "prep.json"
         # resume: candidate already drafted and committed in an earlier attempt
@@ -465,24 +493,29 @@ class Run:
                 return Candidate(vid, prep.get("edits") or [], gate_failure=prep["gate_failure"],
                                  detail=prep.get("detail", ""),
                                  diff_path=prep.get("diff_path"))
-            if prep.get("commit") and G.branch_exists(self.repo, branch):
-                G.worktree_remove(self.repo, wt)
-                G.git(self.repo, "worktree", "add", str(wt), branch, check=True)
-                log(d.name, f"{vid}: resuming committed candidate {prep['commit']}")
-                return Candidate(vid, prep["edits"], diff_path=prep["diff_path"],
-                                 branch=branch, commit=prep["commit"])
-        G.worktree_add(self.repo, wt, branch, self.branch)
+            with self._git_lock:
+                if prep.get("commit") and G.branch_exists(self.repo, branch):
+                    G.worktree_remove(self.repo, wt)
+                    G.git(self.repo, "worktree", "add", str(wt), branch, check=True)
+                    log(d.name, f"{vid}: resuming committed candidate {prep['commit']}")
+                    return Candidate(vid, prep["edits"], diff_path=prep["diff_path"],
+                                     branch=branch, commit=prep["commit"])
+        with self._git_lock:
+            G.worktree_add(self.repo, wt, branch, self.branch)
         hdir = d.harness_dir(wt)
-        variant_brief = (f"You are variant {vid} of round {t}. {cfg.m} variants are "
-                         f"drafted independently from the same incumbent this round "
-                         f"and each is evaluated on the full evolve set; the best "
-                         f"admissible one becomes H_{t + 1}.")
+        variant_brief = slot_brief or (
+            f"You are variant {vid} of round {t}. {cfg.m} variants are "
+            f"drafted independently from the same incumbent this round "
+            f"and each is evaluated on the full evolve set; the best "
+            f"admissible one becomes H_{t + 1}."
+        )
 
         def finish(gate_failure: str, detail: str = "", edits=None, diff_path=None):
             prep_path.write_text(json.dumps(
                 {"gate_failure": gate_failure, "detail": detail, "edits": edits or [],
                  "diff_path": diff_path}, ensure_ascii=False, indent=1))
-            G.worktree_remove(self.repo, wt, branch)
+            with self._git_lock:
+                G.worktree_remove(self.repo, wt, branch)
             log(d.name, f"{vid}: {gate_failure} {detail[:200]}")
             return Candidate(vid, edits or [], gate_failure=gate_failure, detail=detail,
                              diff_path=diff_path)
@@ -490,7 +523,8 @@ class Run:
         prop = propose(d, hdir, report, hist_rows, skill_md, patterns_md, budget,
                        explore, reserved, prune, traces=traces, per_task=inc_ev.per_task,
                        findings=digests, scoreboard=self.scoreboard(),
-                       variant_brief=variant_brief, model=cfg.proposer_model)
+                       variant_brief=variant_brief, model=cfg.proposer_model,
+                       sim_context=sim_context, meta_guidance=meta_guidance)
         (vdir / "proposal.json").write_text(json.dumps(prop, ensure_ascii=False, indent=1))
         if prop["status"] != "done" or prop["n_edits"] == 0:
             return finish("no_proposal", str(prop.get("reason") or prop["status"]))
@@ -540,7 +574,8 @@ class Run:
                            repair_brief={"reasons": verdict.get("reasons"),
                                          "risk_notes": verdict.get("risk_notes"),
                                          "your_declared_edits": prop.get("edits")},
-                           model=cfg.proposer_model)
+                           model=cfg.proposer_model,
+                           sim_context=sim_context, meta_guidance=meta_guidance)
             (vdir / f"proposal_r{attempt + 1}.json").write_text(
                 json.dumps(prop, ensure_ascii=False, indent=1))
             if prop["status"] != "done":
@@ -556,12 +591,15 @@ class Run:
         (vdir / "diff.patch").write_text(diff)
         for e in edits:
             e["component"] = normalize(e.get("component"), diff, d.component_signals)
-        commit = G.commit_path(wt, self.harness_rel,
-                               f"r{t}{vid}: {prop.get('mechanism')}")
+        with self._git_lock:
+            commit = G.commit_path(wt, self.harness_rel,
+                                   f"r{t}{vid}: {prop.get('mechanism')}")
 
-        # liveness smoke: does the candidate run at all (not a selection rule)
-        ok, detail = d.smoke(wt, self.runs, f"r{t}{vid}_smoke",
-                             d.smoke_ids(inc_ev.per_task))
+        if fast_smoke_only:
+            ok, detail = self._fast_smoke(wt)
+        else:
+            ok, detail = d.smoke(wt, self.runs, f"r{t}{vid}_smoke",
+                                 d.smoke_ids(inc_ev.per_task))
         (vdir / "smoke.json").write_text(json.dumps({"ok": ok, **detail}, indent=1))
         if not ok:
             return finish("smoke_fail", json.dumps(detail)[:600], edits,
@@ -603,3 +641,383 @@ class Run:
         ev.save(ep)
         ev.save(self.eval_path(job))
         c.ev = ev
+
+
+    # ------------------------------------------------------------ RRSI-v2 --
+    def _fast_smoke(self, wt: Path) -> tuple[bool, dict]:
+        """0.5s compile + constructor liveness check for Stage-0 (0 Docker rollouts)."""
+        import subprocess, sys as _sys
+        d = self.domain
+        pybin = os.environ.get("RRSI_CODING_PYTHON", _sys.executable)
+        comp = subprocess.run([pybin, "-m", "compileall", "-q", str(d.harness_dir(wt))],
+                              capture_output=True, text=True)
+        if comp.returncode != 0:
+            return False, {"stage": "compile", "detail": (comp.stdout + comp.stderr)[-1200:]}
+        if d.name == "coding":
+            mdl = os.environ.get("RRSI_POLICY_MODEL", "openai/gpt-6-sol")
+            code = (
+                "from pathlib import Path\n"
+                "from harbor_terminus2 import AgentHarness\n"
+                f"a = AgentHarness(logs_dir=Path('/tmp/rrsi_v2_ctor'), model_name={mdl!r})\n"
+                "assert AgentHarness.name() == 'rrsi-terminus2'\n"
+                "print('CTOR_OK')\n"
+            )
+            ctor = subprocess.run(
+                [pybin, "-c", code], cwd=str(wt / "domains" / "coding"),
+                capture_output=True, text=True,
+                env={**os.environ, "PYTHONPATH": str(wt / "third_party")},
+            )
+            if "CTOR_OK" not in ctor.stdout:
+                return False, {"stage": "ctor", "detail": (ctor.stderr or ctor.stdout)[-1200:]}
+        return True, {"stage": "fast_smoke_ok"}
+
+    def _stage2_confirm_reuse(self, t: int, c: Candidate, rdir: Path,
+                              all_ids: list[str], s1_ids: list[str], s1_job: str) -> int:
+        """Promote a Stage-1 winner to full k confirmation WITHOUT repeating Stage-1 trials."""
+        d, cfg = self.domain, self.cfg
+        job = f"r{t}{c.variant}"
+        ep = rdir / c.variant / "eval.json"
+        if ep.exists():
+            c.ev = EvalResult.load(ep)
+            return 0
+        wt = self.wt_root / job
+        rem_ids = [x for x in all_ids if x not in s1_ids]
+        extra_k = max(0, cfg.k - cfg.v2_stage1_k)
+        new_trials = 0
+
+        s2_rem_job = f"{job}_s2rem"
+        if rem_ids:
+            d.run(wt, self.runs, s2_rem_job, rem_ids, cfg.k, log_prefix=s2_rem_job)
+            new_trials += len(rem_ids) * cfg.k
+
+        s2_ext_job = f"{job}_s2ext"
+        if extra_k > 0 and s1_ids:
+            d.run(wt, self.runs, s2_ext_job, s1_ids, extra_k, log_prefix=s2_ext_job)
+            new_trials += len(s1_ids) * extra_k
+
+        merged = self.jobs / job
+        if merged.exists():
+            shutil.rmtree(merged)
+        merged.mkdir(parents=True, exist_ok=True)
+        for src_job in (s1_job, s2_ext_job, s2_rem_job):
+            sdir = self.jobs / src_job
+            if not sdir.exists():
+                continue
+            for td in sorted(sdir.iterdir()):
+                if td.is_dir() and (td / "result.json").exists():
+                    dst = merged / f"{src_job}__{td.name}"
+                    if not dst.exists():
+                        os.symlink(td.resolve(), dst)
+
+        per_task, extra = d.score(self.runs, job, all_ids, cfg.k)
+        ev = aggregate(job, cfg.k, per_task, extra)
+        ev.save(ep)
+        ev.save(self.eval_path(job))
+        c.ev = ev
+        return new_trials
+
+    def _round_v2(self, t: int, dry_run: bool = False) -> None:
+        d, cfg = self.domain, self.cfg
+        t_round_start = time.time()
+        fr = self.frontier()
+        inc = fr["incumbent"]
+        if inc["harness_tree"] != self.harness_tree(self.branch):
+            raise SystemExit(f"harness tree of {self.branch} != frontier")
+        delta = self.delta()
+        rdir = self.runs / f"r{t}"
+        rdir.mkdir(exist_ok=True)
+        ids = d.evolve_ids()
+        inc_ev = self.incumbent_eval(fr)
+        if not self.task_stats.path.exists():
+            self.task_stats.update(inc_ev)
+
+        log(d.name, f"=== [RRSI-v2] round {t}/{cfg.T} inc={inc['commit']} "
+            f"S={inc_ev.S:.4f} C={inc_ev.C} S*={fr['S_star']:.4f} delta={delta:.5f} ===")
+
+        # 1) Analysis (cached by incumbent harness_tree + job)
+        traces = self.build_traces(inc["job"], inc_ev.per_task)
+        report_path = rdir / "analysis_report.json"
+        cache_dir = self.runs / "analysis_cache" / f"{inc['harness_tree']}_{inc['job']}"
+        if report_path.exists():
+            report = json.loads(report_path.read_text())
+            log(d.name, "reusing round analysis_report.json")
+        elif cfg.v2_cache_analysis and (cache_dir / "analysis_report.json").exists():
+            report = json.loads((cache_dir / "analysis_report.json").read_text())
+            report_path.write_text(json.dumps(report, ensure_ascii=False, indent=1))
+            if (cache_dir / "digests").exists():
+                dst_dg = rdir / "analysis" / "digests"
+                dst_dg.mkdir(parents=True, exist_ok=True)
+                for p in (cache_dir / "digests").glob("*.json"):
+                    shutil.copy2(p, dst_dg / p.name)
+            log(d.name, f"[v2] cache HIT for analysis ({inc['harness_tree']})")
+        else:
+            prior = (json.loads(self.global_analysis.read_text())
+                     if self.global_analysis.exists() else {})
+            report = analyze(d, traces, inc_ev.per_task, rdir,
+                             prior_modes=prior.get("failure_modes"),
+                             prior_habits=prior.get("success_habits"),
+                             model=cfg.analyst_model)
+            report_path.write_text(json.dumps(report, ensure_ascii=False, indent=1))
+            if cfg.v2_cache_analysis:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                (cache_dir / "analysis_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))
+                src_dg = rdir / "analysis" / "digests"
+                if src_dg.exists():
+                    (cache_dir / "digests").mkdir(parents=True, exist_ok=True)
+                    for p in src_dg.glob("*.json"):
+                        shutil.copy2(p, cache_dir / "digests" / p.name)
+        self.global_analysis.write_text(json.dumps(
+            {"failure_modes": report.get("failure_modes"),
+             "success_habits": report.get("success_habits")}, ensure_ascii=False, indent=1))
+        if dry_run:
+            return
+
+        # 2) Directives + SIM + Meta-Guidance + Portfolio Slots
+        budget = edit_budget(t, cfg.T, cfg.b_min, cfg.b_max)
+        traj = [x["S"] for x in fr["trajectory"]]
+        sigma = stall_flag(traj, t, cfg.w, delta)
+        tried = self.history.tried()
+        explore = exploration(t, sigma, tried, cfg.m_draft)
+        prune = self.history.prune_set(t, cfg.n_prune)
+        hist_rows = self.history.render()
+        digests = load_digests(rdir)
+        skill_md, patterns_md = d.constitution(self.repo)
+        sim_ctx = self.sim.render_for_proposer() if cfg.v2_sim_enabled else ""
+        meta_guidance = self.meta_guidance_path.read_text() if self.meta_guidance_path.exists() else ""
+        meta_state = json.loads(self.meta_state_path.read_text()) if self.meta_state_path.exists() else {}
+
+        slots = build_portfolio_slots(cfg.v2_m_gen, budget, explore["untried"], meta_state)
+        (rdir / "directives.json").write_text(json.dumps(
+            {"t": t, "v2": True, "b_t": budget, "sigma_t": sigma, "tried": sorted(tried),
+             "explore": explore, "prune_set": prune, "delta": delta, "S_star": fr["S_star"],
+             "portfolio_slots": slots}, indent=1))
+
+        # 3) Parallel Wide Portfolio Drafting (M_gen candidates)
+        def _draft_slot(idx: int) -> Candidate:
+            vid = VARIANT_LABELS[idx]
+            slot = slots[idx]
+            reserved = bool(slot.get("required_components") and any(c in explore["untried"] for c in slot["required_components"]))
+            return self._draft(
+                t, vid, rdir, report, digests, traces, inc_ev,
+                budget, explore, reserved, prune, hist_rows, skill_md, patterns_md,
+                slot_brief=slot["brief"], sim_context=sim_ctx, meta_guidance=meta_guidance,
+                fast_smoke_only=True,
+            )
+
+        with ThreadPoolExecutor(max_workers=max(1, min(cfg.v2_parallel_draft, cfg.v2_m_gen))) as ex:
+            cands: list[Candidate] = list(ex.map(_draft_slot, range(cfg.v2_m_gen)))
+
+        # 4) Stage 0: Calibrated Critic + Diff Dedup + CaT Negative-Trap Probe
+        sim_aps = (self.sim.load().get("antipatterns") or []) if cfg.v2_sim_enabled else []
+        stage0_info: dict[str, dict] = {}
+        live_s0 = [c for c in cands if c.gate_failure is None]
+
+        if cfg.v2_calibrated_critic and live_s0:
+            def _score_s0(c: Candidate):
+                diff = Path(c.diff_path).read_text() if c.diff_path and Path(c.diff_path).exists() else ""
+                prop_p = rdir / c.variant / "proposal.json"
+                summary = json.loads(prop_p.read_text()).get("summary", "") if prop_p.exists() else ""
+                cal = review_calibrated(d, diff, summary, edits=c.edits,
+                                        sim_antipatterns=sim_aps, model=cfg.critic_model)
+                (rdir / c.variant / "calibrated_critic.json").write_text(json.dumps(cal, indent=1))
+                return c.variant, cal
+
+            with ThreadPoolExecutor(max_workers=min(4, len(live_s0))) as ex:
+                for vid, cal in ex.map(_score_s0, live_s0):
+                    stage0_info[vid] = cal
+
+            for c in live_s0:
+                cal = stage0_info.get(c.variant, {})
+                if not cal.get("safety_pass", True):
+                    c.gate_failure = "calibrated_critic_reject"
+                    c.detail = f"safety gate failed (tok={cal.get('token_safety')}, reg={cal.get('regression_safety')}): {cal.get('key_risk')}"
+                    log(d.name, f"[v2 Stage0] {c.variant} REJECTED: {c.detail}")
+
+        passed_s0 = [c for c in live_s0 if c.gate_failure is None]
+        passed_s0.sort(key=lambda c: -stage0_info.get(c.variant, {}).get("overall_score", 3.0))
+        kept_s0: list[Candidate] = []
+        kept_diffs: list[str] = []
+        for c in passed_s0:
+            diff = Path(c.diff_path).read_text() if c.diff_path and Path(c.diff_path).exists() else ""
+            if any(diff_similarity(diff, kd) >= cfg.v2_dedup_threshold for kd in kept_diffs):
+                c.gate_failure = "dedup_pruned"
+                c.detail = f"near-duplicate diff (sim >= {cfg.v2_dedup_threshold})"
+                log(d.name, f"[v2 Stage0] {c.variant} PRUNED (duplicate diff)")
+                continue
+            kept_s0.append(c)
+            kept_diffs.append(diff)
+
+        if cfg.v2_challenger_enabled and kept_s0 and d.name == "coding":
+            trap_path = rdir / "cat_negative_trap.json"
+            trap = json.loads(trap_path.read_text()) if trap_path.exists() else None
+            if trap is None:
+                try:
+                    trap = generate_negative_trap(report.get("failure_modes") or [], model=cfg.analyst_model)
+                    if trap:
+                        trap_path.write_text(json.dumps(trap, indent=1))
+                except Exception as e:
+                    log(d.name, f"[v2 Challenger] skipped ({e})")
+                    trap = None
+            if trap:
+                base_probe = probe_patch_on_trap(trap, "", model=cfg.analyst_model)
+                log(d.name, f"[v2 Challenger] trap={trap['task_id']} base: pass={base_probe['passed']} turns={base_probe['turns']} ~tok={base_probe['approx_tokens']} ({base_probe['wall_s']}s)")
+                for c in kept_s0:
+                    diff = Path(c.diff_path).read_text() if c.diff_path and Path(c.diff_path).exists() else ""
+                    added = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+                    p_res = probe_patch_on_trap(trap, added, model=cfg.analyst_model)
+                    (rdir / c.variant / "cat_trap_probe.json").write_text(json.dumps({"base": base_probe, "cand": p_res}, indent=1))
+                    tok_ratio = p_res["approx_tokens"] / max(1, base_probe["approx_tokens"])
+                    log(d.name, f"[v2 Challenger] {c.variant}: pass={p_res['passed']} turns={p_res['turns']} tok_ratio={tok_ratio:.2f}x ({p_res['wall_s']}s)")
+                    if (not p_res["passed"] and base_probe["passed"]) or (tok_ratio >= 1.65 and p_res["turns"] > base_probe["turns"]):
+                        c.gate_failure = "challenger_trap_fail"
+                        c.detail = f"CaT negative trap failed/bloated (pass={p_res['passed']}, tok_ratio={tok_ratio:.2f}x)"
+                        log(d.name, f"[v2 Stage0] {c.variant} REJECTED by Challenger: {c.detail}")
+
+        stage1_pool = [c for c in kept_s0 if c.gate_failure is None][:cfg.v2_m_stage1]
+        for c in kept_s0:
+            if c.gate_failure is None and c not in stage1_pool:
+                c.gate_failure = "stage0_ranked_out"
+                c.detail = f"ranked outside top {cfg.v2_m_stage1} in Stage 0"
+
+        # 5) Stage 1: Task-CoEvolve Adaptive Subset Racing (k = v2_stage1_k)
+        mode_tasks = []
+        for m in (report.get("failure_modes") or [])[:4]:
+            mode_tasks.extend(m.get("affected_tasks") or [])
+
+        stage1_metrics: dict[str, dict] = {}
+        stage1_specs: dict[str, dict] = {}
+        total_rollouts_spent = 0
+
+        for c in stage1_pool:
+            preds = [p for e in c.edits for p in (e.get("predicted_affected") or [])]
+            spec = select_stage1_subset(
+                ids, inc_ev, self.task_stats,
+                predicted_affected=preds,
+                mode_tasks=mode_tasks,
+                max_frontier=cfg.v2_stage1_max_frontier,
+                n_sentinel=cfg.v2_stage1_sentinel,
+                seed=t * 17 + ord(c.variant),
+            )
+            stage1_specs[c.variant] = spec
+            s1_job = f"r{t}{c.variant}_s1"
+            wt = self.wt_root / f"r{t}{c.variant}"
+            log(d.name, f"[v2 Stage1] {c.variant}: evaluating {len(spec['ids'])}/{len(ids)} tasks x k={cfg.v2_stage1_k} "
+                f"(target={len(spec['strata']['target'])}, frontier={len(spec['strata']['frontier'])}, sentinel={len(spec['strata']['sentinel'])})")
+            s1_ev = evaluate(d, wt, self.runs, s1_job, spec["ids"], cfg.v2_stage1_k, log_prefix=s1_job)
+            total_rollouts_spent += len(spec["ids"]) * cfg.v2_stage1_k
+            s1_ev.save(rdir / c.variant / "stage1_eval.json")
+            est = anchored_diff_estimate(s1_ev, inc_ev, spec, total_tasks=len(ids))
+            stage1_metrics[c.variant] = {"s1_job": s1_job, "s1_ev": s1_ev, **est}
+            (rdir / c.variant / "stage1_summary.json").write_text(json.dumps({**spec, **est}, indent=1))
+            log(d.name, f"[v2 Stage1] {c.variant}: S_anchored={est['S_anchored']:.4f} (dS={est['dS_anchored']:+.4f}) "
+                f"dC_paired={est['dC_paired']:+.2%} target_hits={est['target_hits']}/{est['target_total']} sent_reg={est['sentinel_regressions']}")
+
+        def _s1_rank_key(c: Candidate) -> float:
+            m = stage1_metrics[c.variant]
+            return m["dS_anchored"] - 0.04 * m["sentinel_regressions"] - 0.05 * max(0.0, m["dC_paired"])
+
+        ranked_s1 = sorted(stage1_pool, key=_s1_rank_key, reverse=True)
+        stage2_pool = ranked_s1[:cfg.v2_m_stage2]
+
+        for c in ranked_s1[cfg.v2_m_stage2:]:
+            m = stage1_metrics[c.variant]
+            c.gate_failure = "pruned_stage1"
+            c.detail = (f"pruned in Stage 1: dS_anchored={m['dS_anchored']:+.4f}, "
+                        f"dC_paired={m['dC_paired']:+.2%}, hits={m['target_hits']}/{m['target_total']}")
+            log(d.name, f"[v2 Stage1] {c.variant} PRUNED: {c.detail}")
+
+        # 6) Stage 2: Zero-Waste Confirmation Evaluation
+        for c in stage2_pool:
+            spec = stage1_specs[c.variant]
+            s1_job = stage1_metrics[c.variant]["s1_job"]
+            log(d.name, f"[v2 Stage2] {c.variant}: confirming to full {len(ids)} tasks x k={cfg.k} (reusing {len(spec['ids'])} Stage-1 trials!)")
+            added_trials = self._stage2_confirm_reuse(t, c, rdir, ids, spec["ids"], s1_job)
+            total_rollouts_spent += added_trials
+            if c.ev is not None:
+                self.task_stats.update(c.ev)
+
+        # 7) Selection
+        winner, decisions = select_round(cands, inc_ev, fr["S_star"], delta, cfg,
+                                         self.history.incumbent_component_counts(), guard_fn=d.guards)
+        (rdir / "decisions.json").write_text(json.dumps([x.to_json() for x in decisions], indent=1))
+
+        contrastive_pairs = []
+        for c, dec in zip(cands, decisions):
+            if self.history.has(t, c.variant):
+                continue
+            if c.ev is None:
+                outcome = (c.gate_failure or "not_evaluated").upper()
+                s1m = stage1_metrics.get(c.variant)
+                self.history.append_candidate(
+                    t, c.variant, c.edits, outcome,
+                    s1m["dS_anchored"] if s1m else None,
+                    s1m["dC_paired"] if s1m else None,
+                    False,
+                    s1m["S_anchored"] if s1m else None,
+                    None, c.diff_path, c.detail,
+                )
+                if s1m and s1m.get("s1_ev"):
+                    contrastive_pairs.append(mine_contrastive(f"r{t}{c.variant}_s1", inc["job"], inc_ev, s1m["s1_ev"]))
+                continue
+            outcome = "ACCEPTED" if c is winner else ("LOST" if dec.admissible else "REJECTED")
+            self.history.append_candidate(t, c.variant, c.edits, outcome, dec.delta_S,
+                                          dec.delta_C, c is winner, dec.S, dec.C,
+                                          c.diff_path, dec.reason)
+            self.attribute(t, c.variant, c.edits, inc_ev, c.ev)
+            contrastive_pairs.append(mine_contrastive(f"r{t}{c.variant}", inc["job"], inc_ev, c.ev))
+            log(d.name, f"{c.variant}: S={dec.S:.4f} dS={dec.delta_S:+.4f} "
+                f"dC={dec.delta_C:+.3f} nu={dec.novelty} -> {outcome}: {dec.reason}")
+
+        # 8) Frontier update
+        if winner is not None:
+            with self._git_lock:
+                G.fast_forward(self.repo, self.branch, winner.commit)
+            new_S, new_C = winner.ev.S, winner.ev.C
+            fr["incumbent"] = {"t": t + 1, "commit": winner.commit,
+                               "harness_tree": self.harness_tree(winner.commit),
+                               "job": winner.ev.job, "S": new_S, "C": new_C,
+                               "extra": winner.ev.extra, "variant": winner.variant}
+            fr["S_star"] = max(fr["S_star"], new_S)
+            log(d.name, f"[v2] ACCEPTED r{t}{winner.variant} -> {winner.commit} S={new_S:.4f} S*={fr['S_star']:.4f}")
+        else:
+            new_S, new_C = inc_ev.S, inc_ev.C
+            log(d.name, f"[v2] no admissible candidate; H_{t+1} = H_{t}")
+
+        traj_entry = {"t": t + 1, "S": new_S, "C": new_C,
+                      "commit": fr["incumbent"]["commit"], "job": fr["incumbent"]["job"],
+                      "rollouts_spent": total_rollouts_spent,
+                      "wall_s": round(time.time() - t_round_start, 1)}
+        fr["trajectory"] = [x for x in fr["trajectory"] if x["t"] <= t] + [traj_entry]
+        self.save_frontier(fr)
+
+        # 9) Update SIM & Outer-Loop Meta-Reflection
+        if cfg.v2_sim_enabled:
+            self.sim.rebuild(self.history.records(), self.scoreboard(), contrastive_pairs)
+        meta_row = {
+            "m_gen": cfg.v2_m_gen,
+            "s0_passed": len(kept_s0),
+            "s1_evaluated": len(stage1_pool),
+            "s2_confirmed": len(stage2_pool),
+            "accepted": winner.variant if winner else None,
+            "rollouts_spent": total_rollouts_spent,
+            "full_equiv_rollouts": cfg.v2_m_gen * len(ids) * cfg.k,
+            "components_drafted": sorted({comp for c in cands for comp in c.components}),
+            "wall_s": round(time.time() - t_round_start, 1),
+        }
+        record_meta_metrics(self.meta_metrics_path, t, meta_row)
+        if cfg.v2_meta_interval > 0 and ((t + 1) % cfg.v2_meta_interval == 0):
+            try:
+                m_out = meta_reflect(
+                    load_meta_metrics(self.meta_metrics_path),
+                    self.sim.render_for_proposer(),
+                    self.meta_guidance_path,
+                    self.meta_state_path,
+                    model=cfg.analyst_model,
+                )
+                log(d.name, f"[v2 Meta-Evolver] updated meta_guidance.md; prefer={m_out.get('prefer_components')}")
+            except Exception as e:
+                log(d.name, f"[v2 Meta-Evolver] skipped ({e})")
+
+        with self._git_lock:
+            for c in cands:
+                G.worktree_remove(self.repo, self.wt_root / f"r{t}{c.variant}")

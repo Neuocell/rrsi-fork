@@ -82,6 +82,21 @@ class RRSIConfig:
     proposer_model: str = "claude-opus-4-8"
     analyst_model: str = "claude-opus-4-8"
     critic_model: str = "claude-opus-4-8"
+    # ---- RRSI-v2 innovations (opt-in; False preserves exact vanilla RRSI) --
+    v2_enabled: bool = False
+    v2_m_gen: int = 4                 # wide parallel portfolio generation pool
+    v2_m_stage1: int = 3              # top Stage-0 survivors sent to Stage-1 racing
+    v2_m_stage2: int = 1              # top Stage-1 survivors promoted to Stage-2 full confirm
+    v2_stage1_k: int = 1              # trials per task in Stage-1 subset racing
+    v2_stage1_max_frontier: int = 20  # cap on target + frontier tasks in Stage-1
+    v2_stage1_sentinel: int = 4       # rotating saturated sentinel tasks in Stage-1
+    v2_calibrated_critic: bool = True # hard safety gate (Reg>=3, Tok>=3) + ROI ranking
+    v2_sim_enabled: bool = True       # structured Self-Improvement Memory + contrastive pairs
+    v2_challenger_enabled: bool = True# CaT negative-trap Docker token-bloat probe
+    v2_meta_interval: int = 1         # run outer-loop Meta-Reflection every N rounds
+    v2_cache_analysis: bool = True    # reuse analysis_report when incumbent harness unchanged
+    v2_parallel_draft: int = 4        # concurrent candidate drafting workers
+    v2_dedup_threshold: float = 0.75  # drop near-duplicate diffs before Stage-1
     notes: dict = field(default_factory=dict)
 
     @classmethod
