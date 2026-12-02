@@ -687,12 +687,20 @@ class Run:
 
         s2_rem_job = f"{job}_s2rem"
         if rem_ids:
-            d.run(wt, self.runs, s2_rem_job, rem_ids, cfg.k, log_prefix=s2_rem_job)
+            for _att in range(2):
+                d.run(wt, self.runs, s2_rem_job, rem_ids, cfg.k, log_prefix=s2_rem_job)
+                _pt, _ = d.score(self.runs, s2_rem_job, rem_ids, cfg.k)
+                if sum(x.missing for x in _pt.values()) == 0:
+                    break
             new_trials += len(rem_ids) * cfg.k
 
         s2_ext_job = f"{job}_s2ext"
         if extra_k > 0 and s1_ids:
-            d.run(wt, self.runs, s2_ext_job, s1_ids, extra_k, log_prefix=s2_ext_job)
+            for _att in range(2):
+                d.run(wt, self.runs, s2_ext_job, s1_ids, extra_k, log_prefix=s2_ext_job)
+                _pt, _ = d.score(self.runs, s2_ext_job, s1_ids, extra_k)
+                if sum(x.missing for x in _pt.values()) == 0:
+                    break
             new_trials += len(s1_ids) * extra_k
 
         merged = self.jobs / job
@@ -863,15 +871,31 @@ class Run:
                 log(d.name, f"[v2 Challenger] trap={trap['task_id']} base: pass={base_probe['passed']} turns={base_probe['turns']} ~tok={base_probe['approx_tokens']} ({base_probe['wall_s']}s)")
                 for c in kept_s0:
                     diff = Path(c.diff_path).read_text() if c.diff_path and Path(c.diff_path).exists() else ""
-                    added = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+                    # Extract ONLY prompt-template additions (never inject raw Python diff lines as prompt guidance!)
+                    prompt_lines, in_prompt_file = [], False
+                    for line in diff.splitlines():
+                        if line.startswith("+++ b/"):
+                            in_prompt_file = line.endswith(".txt") or "/templates/" in line
+                        elif in_prompt_file and line.startswith("+") and not line.startswith("+++"):
+                            prompt_lines.append(line[1:])
+                    if not prompt_lines:
+                        log(d.name, f"[v2 Challenger] {c.variant}: code-only diff (skipping prompt trap)")
+                        continue
+                    added = "\n".join(prompt_lines)
                     p_res = probe_patch_on_trap(trap, added, model=cfg.analyst_model)
                     (rdir / c.variant / "cat_trap_probe.json").write_text(json.dumps({"base": base_probe, "cand": p_res}, indent=1))
                     tok_ratio = p_res["approx_tokens"] / max(1, base_probe["approx_tokens"])
                     log(d.name, f"[v2 Challenger] {c.variant}: pass={p_res['passed']} turns={p_res['turns']} tok_ratio={tok_ratio:.2f}x ({p_res['wall_s']}s)")
-                    if (not p_res["passed"] and base_probe["passed"]) or (tok_ratio >= 1.65 and p_res["turns"] > base_probe["turns"]):
+                    # Penalize ranking softly; hard-reject ONLY on failure or extreme bloat (>=2.5x)
+                    if c.variant in stage0_info and tok_ratio > 1.35:
+                        stage0_info[c.variant]["overall_score"] = round(
+                            stage0_info[c.variant].get("overall_score", 3.0) - min(1.0, (tok_ratio - 1.35)), 2
+                        )
+                    if (not p_res["passed"] and base_probe["passed"]) or (tok_ratio >= 2.5 and p_res["turns"] > base_probe["turns"]):
                         c.gate_failure = "challenger_trap_fail"
-                        c.detail = f"CaT negative trap failed/bloated (pass={p_res['passed']}, tok_ratio={tok_ratio:.2f}x)"
+                        c.detail = f"CaT negative trap failed/extreme bloat (pass={p_res['passed']}, tok_ratio={tok_ratio:.2f}x)"
                         log(d.name, f"[v2 Stage0] {c.variant} REJECTED by Challenger: {c.detail}")
+                kept_s0.sort(key=lambda c: -stage0_info.get(c.variant, {}).get("overall_score", 3.0))
 
         stage1_pool = [c for c in kept_s0 if c.gate_failure is None][:cfg.v2_m_stage1]
         for c in kept_s0:

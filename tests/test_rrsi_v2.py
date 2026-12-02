@@ -110,3 +110,10 @@ def test_calibrated_critic_hard_safety_gate():
     with patch("rrsi.critic.generate", return_value=fake_good):
         r_good = review_calibrated(None, "+good", "good")
         assert r_good["safety_pass"] is True
+
+
+def test_tmux_session_tags_as_output_plumbing():
+    from domains.coding.adapter import CodingDomain
+    from rrsi.components import normalize
+    diff = "+++ b/third_party/harbor_terminus2/tmux_session.py\n+    async def _find_new_content(self, current_buffer):\n"
+    assert normalize("output_plumbing", diff, CodingDomain.component_signals) == "output_plumbing"
