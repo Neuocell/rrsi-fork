@@ -78,7 +78,13 @@ def generate_negative_trap(failure_modes: list[dict], model: str | None = None,
         try:
             task = json.loads(raw)
         except Exception:
-            continue
+            idx = raw.find("{")
+            if idx == -1:
+                continue
+            try:
+                task, _ = json.JSONDecoder().raw_decode(raw, idx)
+            except Exception:
+                continue
         if not all(k in task for k in ("instruction", "setup_sh", "verify_sh", "oracle_sh", "naive_fail_sh")):
             continue
         qc = docker_qc(task, image=image)
@@ -117,11 +123,18 @@ def probe_patch_on_trap(task: dict, prompt_addition: str, model: str | None = No
             total_chars += len(transcript) + len(sys_p)
             raw = generate(transcript, system=sys_p, json_only=True, model=model, max_tokens=500)
             total_chars += len(raw)
+            act = None
             try:
                 act = json.loads(raw)
             except Exception:
-                m = re.search(r"\{.*\}", raw, re.S)
-                act = json.loads(m.group(0)) if m else {"cmd": "", "task_complete": False}
+                idx = raw.find("{")
+                if idx != -1:
+                    try:
+                        act, _ = json.JSONDecoder().raw_decode(raw, idx)
+                    except Exception:
+                        act = None
+            if not isinstance(act, dict):
+                act = {"cmd": "", "task_complete": False}
             cmd = (act.get("cmd") or "").strip()
             done = bool(act.get("task_complete"))
             out = ""
