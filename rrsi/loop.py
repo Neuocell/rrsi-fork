@@ -927,7 +927,12 @@ class Run:
             wt = self.wt_root / f"r{t}{c.variant}"
             log(d.name, f"[v2 Stage1] {c.variant}: evaluating {len(spec['ids'])}/{len(ids)} tasks x k={cfg.v2_stage1_k} "
                 f"(target={len(spec['strata']['target'])}, frontier={len(spec['strata']['frontier'])}, sentinel={len(spec['strata']['sentinel'])})")
-            s1_ev = evaluate(d, wt, self.runs, s1_job, spec["ids"], cfg.v2_stage1_k, log_prefix=s1_job)
+            s1_ev = None
+            for _att in range(2):
+                s1_ev = evaluate(d, wt, self.runs, s1_job, spec["ids"], cfg.v2_stage1_k, log_prefix=s1_job)
+                if s1_ev.missing == 0:
+                    break
+                log(d.name, f"[v2 Stage1] {c.variant}: {s1_ev.missing}/{s1_ev.n_expected} missing; retrying once")
             total_rollouts_spent += len(spec["ids"]) * cfg.v2_stage1_k
             s1_ev.save(rdir / c.variant / "stage1_eval.json")
             est = anchored_diff_estimate(s1_ev, inc_ev, spec, total_tasks=len(ids))
