@@ -65,7 +65,7 @@ from .adaptive_eval import (
 from .analyst import analyze, load_digests
 from .calibrate import calibrate as _calibrate, write as _write_cal
 from .challenger import generate_negative_trap, probe_patch_on_trap
-from .components import normalize
+from .components import normalize, novelty
 from .config import RRSIConfig
 from .critic import review, review_calibrated
 from .evaluate import EvalResult, aggregate, evaluate
@@ -210,6 +210,7 @@ class Run:
         log(self.domain.name, f"baseline: {len(ids)} tasks x k={self.cfg.k} -> job {job}")
         ev = evaluate(self.domain, wt, self.runs, job, ids, self.cfg.k,
                       log_prefix=f"{job}")
+        self.eval_path(job).parent.mkdir(parents=True, exist_ok=True)
         ev.save(self.eval_path(job))
         if ev.missing > self.cfg.invalid_missing_frac * ev.n_expected:
             raise SystemExit(f"baseline invalid: {ev.missing}/{ev.n_expected} trials missing")
@@ -244,8 +245,16 @@ class Run:
         ref = ref or self.branch
         wt = self.checkout(f"heldout_{label}", ref)
         job = f"heldout_{label}"
-        ev = evaluate(self.domain, wt, self.runs, job, ids, k or self.cfg.k,
-                      log_prefix=job)
+        k_use = k or self.cfg.k
+        ev = None
+        for attempt in range(2):
+            ev = evaluate(self.domain, wt, self.runs, job, ids, k_use,
+                          log_prefix=job)
+            if ev.missing == 0 or ev.missing <= self.cfg.invalid_missing_frac * ev.n_expected:
+                break
+            log(self.domain.name, f"heldout {label}: {ev.missing}/{ev.n_expected} trials missing"
+                f"{'; retrying once' if attempt == 0 else ''}")
+        self.eval_path(job).parent.mkdir(parents=True, exist_ok=True)
         ev.save(self.eval_path(job))
         log(self.domain.name, f"heldout {label} @ {G.rev(self.repo, ref)}: S={ev.S:.4f} "
             f"C={ev.C} missing={ev.missing}/{ev.n_expected} {json.dumps(ev.extra)[:200]}")
@@ -941,19 +950,17 @@ class Run:
             log(d.name, f"[v2 Stage1] {c.variant}: S_anchored={est['S_anchored']:.4f} (dS={est['dS_anchored']:+.4f}) "
                 f"dC_paired={est['dC_paired']:+.2%} target_hits={est['target_hits']}/{est['target_total']} sent_reg={est['sentinel_regressions']}")
 
-        def _s1_rank_key(c: Candidate) -> float:
+        inc_counts = self.history.incumbent_component_counts()
+        stage2_pool, pruned_s1 = stage1_select_for_stage2(
+            stage1_pool, stage1_metrics, inc_counts, delta, cfg
+        )
+        for c, reason in pruned_s1:
+            c.gate_failure = reason
             m = stage1_metrics[c.variant]
-            return m["dS_anchored"] - 0.04 * m["sentinel_regressions"] - 0.05 * max(0.0, m["dC_paired"])
-
-        ranked_s1 = sorted(stage1_pool, key=_s1_rank_key, reverse=True)
-        stage2_pool = ranked_s1[:cfg.v2_m_stage2]
-
-        for c in ranked_s1[cfg.v2_m_stage2:]:
-            m = stage1_metrics[c.variant]
-            c.gate_failure = "pruned_stage1"
-            c.detail = (f"pruned in Stage 1: dS_anchored={m['dS_anchored']:+.4f}, "
-                        f"dC_paired={m['dC_paired']:+.2%}, hits={m['target_hits']}/{m['target_total']}")
-            log(d.name, f"[v2 Stage1] {c.variant} PRUNED: {c.detail}")
+            c.detail = (f"{reason}: dS_anchored={m['dS_anchored']:+.4f}, "
+                        f"dC_med={m.get('dC_median', m['dC_paired']):+.2%}, "
+                        f"hits={m['target_hits']}/{m['target_total']}, sent_reg={m['sentinel_regressions']}")
+            log(d.name, f"[v2 Stage1] {c.variant} PRUNED ({reason}): {c.detail}")
 
         # 6) Stage 2: Zero-Waste Confirmation Evaluation
         for c in stage2_pool:
@@ -1050,3 +1057,47 @@ class Run:
         with self._git_lock:
             for c in cands:
                 G.worktree_remove(self.repo, self.wt_root / f"r{t}{c.variant}")
+
+
+def stage1_select_for_stage2(
+    stage1_pool: list[Candidate],
+    stage1_metrics: dict[str, dict],
+    incumbent_counts: dict[str, int],
+    delta: float,
+    cfg: RRSIConfig,
+) -> tuple[list[Candidate], list[tuple[Candidate, str]]]:
+    """Rank Stage-1 candidates aligned with Algorithm 2 cost budget + novelty,
+    and early-abort clearly failing candidates (dS_anchored < -delta) to avoid wasted Stage-2 rollouts."""
+    def _rank_key(c: Candidate) -> float:
+        m = stage1_metrics[c.variant]
+        dS = float(m["dS_anchored"])
+        dC = float(m.get("dC_median", m.get("dC_paired", 0.0)))
+        nov = novelty(c.components, incumbent_counts)
+        reg = int(m.get("sentinel_regressions", 0))
+        hits = int(m.get("target_hits", 0))
+        if dS > delta:
+            # Align with Eq. (tokenbudget): only penalize cost exceeding allowed budget!
+            budget = cfg.beta0 + cfg.beta1 * dS
+            cost_pen = 0.05 * min(2.0, max(0.0, dC - budget))
+        else:
+            cost_pen = 0.04 * min(2.0, max(0.0, dC))
+        return dS - 0.05 * reg - cost_pen + 0.02 * nov + 0.005 * hits
+
+    ranked = sorted(stage1_pool, key=_rank_key, reverse=True)
+    eligible, pruned = [], []
+    for c in ranked:
+        m = stage1_metrics[c.variant]
+        dS = float(m["dS_anchored"])
+        nov = novelty(c.components, incumbent_counts)
+        reg = int(m.get("sentinel_regressions", 0))
+        # Early-abort floor: never waste Stage-2 rollouts on a clear Stage-1 regression
+        floor = (-1.5 * delta) if (nov > 0 and reg == 0) else (-delta)
+        if dS < floor:
+            pruned.append((c, "pruned_stage1_early_abort"))
+        else:
+            eligible.append(c)
+
+    stage2_pool = eligible[:cfg.v2_m_stage2]
+    for c in eligible[cfg.v2_m_stage2:]:
+        pruned.append((c, "pruned_stage1"))
+    return stage2_pool, pruned

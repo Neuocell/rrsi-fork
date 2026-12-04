@@ -74,6 +74,8 @@ def select_stage1_subset(
     max_frontier: int = 20,
     n_sentinel: int = 4,
     seed: int = 0,
+    min_frontier: int = 3,
+    max_weight: float = 2.0,
 ) -> dict:
     """Build causal stratified Stage-1 task list and Hajek stratum weights.
 
@@ -104,16 +106,18 @@ def select_stage1_subset(
 
     # Rank frontier by Bernoulli variance p*(1-p) + headroom bonus (1-p)
     frontier_all.sort(key=lambda t: -(means[t] * (1.0 - means[t]) + 0.15 * (1.0 - means[t])))
-    frontier_sel = frontier_all[:max(0, max_frontier - len(target_set))]
+    # Decouple frontier floor from target_set so a single frontier task can never get 7x weight!
+    n_front_quota = max(min(min_frontier, len(frontier_all)), max_frontier - len(target_set))
+    frontier_sel = frontier_all[:n_front_quota]
 
     # Rotate sentinel sample deterministically by seed
     rng = random.Random(seed)
     n_s = min(n_sentinel, len(saturated_all))
     sentinel_sel = rng.sample(saturated_all, n_s) if n_s > 0 else []
 
-    # Hajek inverse-probability weights per stratum
-    w_front = (len(frontier_all) / len(frontier_sel)) if frontier_sel else 1.0
-    w_sent = (len(saturated_all) / len(sentinel_sel)) if sentinel_sel else 1.0
+    # Winsorized Hajek inverse-probability weights (capped at max_weight to prevent noise blow-up)
+    w_front = min(max_weight, len(frontier_all) / len(frontier_sel)) if frontier_sel else 1.0
+    w_sent = min(max_weight, len(saturated_all) / len(sentinel_sel)) if sentinel_sel else 1.0
 
     weights = {}
     for t in target_set:
@@ -169,24 +173,29 @@ def anchored_diff_estimate(
     dS_hat = diff_num / max(1, total_tasks)
     S_hat = max(0.0, min(1.0, inc_ev.S + dS_hat))
 
-    # Paired token cost change on the exact same evaluated tasks
-    inc_toks, cand_toks = [], []
+    # Paired token cost change (both mean and outlier-resistant per-task median)
+    import statistics as _stats
+    inc_toks, cand_toks, rel_changes = [], [], []
     for tid in weights:
         if tid in inc_ev.per_task and tid in cand_ev.per_task:
             it = [x for x in inc_ev.per_task[tid].tokens if isinstance(x, (int, float)) and x > 0]
             ct = [x for x in cand_ev.per_task[tid].tokens if isinstance(x, (int, float)) and x > 0]
             if it and ct:
-                inc_toks.append(sum(it) / len(it))
-                cand_toks.append(sum(ct) / len(ct))
+                im, cm = sum(it) / len(it), sum(ct) / len(ct)
+                inc_toks.append(im)
+                cand_toks.append(cm)
+                rel_changes.append((cm - im) / im)
     dC_paired = (
         relative_cost_change(sum(cand_toks) / len(cand_toks), sum(inc_toks) / len(inc_toks))
         if inc_toks and cand_toks else 0.0
     )
+    dC_median = _stats.median(rel_changes) if rel_changes else dC_paired
 
     return {
         "S_anchored": round(S_hat, 6),
         "dS_anchored": round(dS_hat, 6),
         "dC_paired": round(dC_paired, 4),
+        "dC_median": round(dC_median, 4),
         "target_hits": target_hits,
         "target_total": target_total,
         "sentinel_regressions": sentinel_regressions,
