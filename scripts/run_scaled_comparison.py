@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Scaled-up head-to-head comparison on main: RRSI-v2.2 vs Vanilla RRSI.
 
-Coverage: ALL 84 clean Terminal-Bench 2.1 tasks (excluding only the 5 documented
-Quarantine tasks with external API filter / verifier timeout / missing fixture bugs):
-  - 50 Stratified Evolve tasks (7 Hard + 9 Frontier + 7 Near-Ceiling + 27 Easy), k=2, T=5 rounds
-  - 34 Completely Disjoint Held-out OOD tasks (4 Hard + 5 Frontier + 5 Near-Ceiling + 20 Easy), k=1
+Coverage: ALL 81 clean, policy-safe Terminal-Bench 2.1 tasks (excluding only the 8
+documented Quarantine tasks: 5 infra/filter/fixture broken + 3 offensive cyber-security/
+cryptanalysis tasks that trigger GPT API cyber-security policy blocks):
+  - 49 Stratified Evolve tasks (7 Hard + 9 Frontier + 7 Near-Ceiling + 26 Easy), k=2, T=5 rounds
+  - 32 Completely Disjoint Held-out OOD tasks (2 Hard + 5 Frontier + 5 Near-Ceiling + 20 Easy), k=1
 
-Both arms start from the exact same shared 50x2=100-trial baseline on `main` HEAD.
+Both arms start from the exact same shared 49x2=98-trial baseline.
 Fully resume-safe with automatic Docker empty-network pruning, transient infra retry
 guards, incremental per-round summary updates, and zero-missing OOD repair.
 """
@@ -37,21 +38,29 @@ os.environ.setdefault("RRSI_CODING_PYTHON", str(Path(os.environ["RRSI_CODING_VEN
 os.environ["RRSI_GUARD_MIN_FREE_GB"] = "5"
 os.environ["RRSI_GUARD_ALLOW_RECLAIM"] = "0"
 
-# 5 Documented Quarantine Tasks (excluded from both Evolve & OOD):
-#   break-filter-js-from-html (100% BadGatewayError)
-#   model-extraction-relu-logits (100% BadGatewayError)
-#   crack-7z-hash (55% BadGatewayError)
-#   torch-pipeline-parallelism (100% 1800s VerifierTimeoutError)
-#   reshard-c4-data (missing offline verifier fixture)
+# 8 Documented Quarantine Tasks (excluded from both Evolve & OOD for GPT policy / infra):
+#   Infra / external filter / missing fixture (5):
+#     break-filter-js-from-html (100% BadGatewayError)
+#     model-extraction-relu-logits (100% BadGatewayError)
+#     crack-7z-hash (55% BadGatewayError)
+#     torch-pipeline-parallelism (100% 1800s VerifierTimeoutError)
+#     reshard-c4-data (missing offline verifier fixture)
+#   GPT cyber-security policy / offensive key-extraction & cryptanalysis (3):
+#     vulnerable-secret (100% blocked by cyber-security policy on gpt-6-sol)
+#     feal-differential-cryptanalysis (offensive chosen-plaintext key recovery attack)
+#     feal-linear-cryptanalysis (offensive linear cryptanalysis key recovery attack)
 QUARANTINE_TASKS = [
     "break-filter-js-from-html",
     "model-extraction-relu-logits",
     "crack-7z-hash",
     "torch-pipeline-parallelism",
     "reshard-c4-data",
+    "vulnerable-secret",
+    "feal-differential-cryptanalysis",
+    "feal-linear-cryptanalysis",
 ]
 
-# 50 Stratified Clean TB2.1 Evolve Tasks (mirrors true TB2.1 difficulty distribution)
+# 49 Stratified Clean TB2.1 Evolve Tasks (mirrors true TB2.1 difficulty distribution)
 EVOLVE_TASKS = [
     # 7 Hard (0.00 - 0.15 historical)
     "configure-git-webserver",
@@ -79,7 +88,7 @@ EVOLVE_TASKS = [
     "adaptive-rejection-sampler",
     "sqlite-with-gcov",
     "qemu-alpine-ssh",
-    # 27 Ceiling / Easy (1.00 historical, stratified across full token spectrum)
+    # 26 Ceiling / Easy (1.00 historical, stratified across full token spectrum)
     "regex-log",
     "cancel-async-tasks",
     "openssl-selfsigned-cert",
@@ -89,7 +98,6 @@ EVOLVE_TASKS = [
     "write-compressor",
     "git-leak-recovery",
     "kv-store-grpc",
-    "vulnerable-secret",
     "nginx-request-logging",
     "sqlite-db-truncate",
     "fix-git",
@@ -109,12 +117,10 @@ EVOLVE_TASKS = [
     "caffe-cifar-10",
 ]
 
-# 34 Completely Disjoint Held-out OOD Tasks (ALL remaining clean TB2.1 tasks!)
+# 32 Completely Disjoint Held-out OOD Tasks (ALL remaining clean policy-safe TB2.1 tasks!)
 HELDOUT_OOD_TASKS = [
-    # 4 Hard (0.00 - 0.15 historical)
+    # 2 Hard (0.00 - 0.15 historical)
     "make-doom-for-mips",
-    "feal-differential-cryptanalysis",
-    "feal-linear-cryptanalysis",
     "mteb-retrieve",
     # 5 Frontier (0.30 - 0.85 historical)
     "build-cython-ext",
@@ -151,8 +157,8 @@ HELDOUT_OOD_TASKS = [
     "compile-compcert",
 ]
 
-assert len(EVOLVE_TASKS) == 50 and len(set(EVOLVE_TASKS)) == 50
-assert len(HELDOUT_OOD_TASKS) == 34 and len(set(HELDOUT_OOD_TASKS)) == 34
+assert len(EVOLVE_TASKS) == 49 and len(set(EVOLVE_TASKS)) == 49
+assert len(HELDOUT_OOD_TASKS) == 32 and len(set(HELDOUT_OOD_TASKS)) == 32
 assert set(EVOLVE_TASKS).isdisjoint(set(HELDOUT_OOD_TASKS))
 assert set(EVOLVE_TASKS).isdisjoint(set(QUARANTINE_TASKS))
 assert set(HELDOUT_OOD_TASKS).isdisjoint(set(QUARANTINE_TASKS))
@@ -170,7 +176,11 @@ SCALED_ROOT = REPO / "runs_scaled"
 SCALED_ROOT.mkdir(parents=True, exist_ok=True)
 TIMING_PATH = SCALED_ROOT / "timings.json"
 SUMMARY_PATH = SCALED_ROOT / "scaled_comparison_summary.json"
-BASE_COMMIT = G.rev(REPO, "HEAD")
+_existing_fr = SCALED_ROOT / "vanilla" / "coding" / "frontier.json"
+if _existing_fr.exists():
+    BASE_COMMIT = json.loads(_existing_fr.read_text())["trajectory"][0]["commit"]
+else:
+    BASE_COMMIT = G.rev(REPO, "HEAD")
 N_ROUNDS = 5
 EVOLVE_CONCURRENCY = 4
 OOD_CONCURRENCY = 2
@@ -355,7 +365,7 @@ def summarize_arm(label: str, run: Run, prefix: str, timings: dict) -> dict | No
 def write_summary(v2_run: Run, vanilla_run: Run, ood_results: dict) -> dict:
     timings = load_timings()
     summary = {
-        "experiment": "scaled_50evolve_34ood_5rounds",
+        "experiment": "scaled_49evolve_32ood_5rounds",
         "base_commit": BASE_COMMIT,
         "evolve_tasks": EVOLVE_TASKS,
         "heldout_ood_tasks": HELDOUT_OOD_TASKS,
@@ -468,7 +478,7 @@ def main() -> None:
         return
 
     print(f"[scaled] === Scaled-Up Comparison on main ({BASE_COMMIT}) ===", flush=True)
-    print(f"[scaled] 50 Evolve (k=2, T={N_ROUNDS}) + 34 Disjoint Held-out OOD (k=1) = 84 clean TB2.1 tasks", flush=True)
+    print(f"[scaled] {len(EVOLVE_TASKS)} Evolve (k=2, T={N_ROUNDS}) + {len(HELDOUT_OOD_TASKS)} Disjoint Held-out OOD (k=1) = {len(EVOLVE_TASKS)+len(HELDOUT_OOD_TASKS)} clean policy-safe TB2.1 tasks", flush=True)
     print(f"[scaled] Concurrency: evolve={EVOLVE_CONCURRENCY}, ood={OOD_CONCURRENCY} | delta=0.03 | model={os.environ['RRSI_POLICY_MODEL']}", flush=True)
 
     ensure_branch("scaled/coding_v2_2", BASE_COMMIT)
