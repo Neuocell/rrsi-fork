@@ -60,7 +60,10 @@ VERIFIER_ENV=(
 )
 
 # Keep the guard attached to this Harbor PID across exec, including fresh jobs.
-"$REPO/scripts/guard_disk.sh" "$JOBS_DIR/$JOB_NAME" 12 20 "$$" &
+GUARD_SCRIPT="${RRSI_CODING_GUARD:-$REPO/scripts/guard_disk.sh}"
+echo "[coding] disk guard: $GUARD_SCRIPT (min-free ${RRSI_GUARD_MIN_FREE_GB:-8} GiB)"
+"$GUARD_SCRIPT" "$JOBS_DIR/$JOB_NAME" \
+  "${RRSI_GUARD_MIN_FREE_GB:-8}" 20 "$$" &
 
 if "$RESUME"; then
   exec "$VENV/bin/harbor" job resume --job-path "$JOBS_DIR/$JOB_NAME" \

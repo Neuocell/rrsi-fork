@@ -219,7 +219,7 @@ class CodingDomain(Domain):
                 jdir.rename(stale)
                 print(f"[coding] job {job} has no resumable Harbor state; moved to "
                       f"{stale.name} and re-running", flush=True)
-        script = root / "domains" / "coding" / "scripts" / "run_eval.sh"
+        script = HERE / "scripts" / "run_eval.sh"
         cmd = [str(script), job, dataset, str(k), str(CFG.get("concurrency", 10)),
                "--jobs-dir", str(jobs)]
         if resume:
@@ -232,6 +232,7 @@ class CodingDomain(Domain):
         env = {**os.environ, "RRSI_CODING_ROOT": str(root / "domains" / "coding"),
                "RRSI_CODING_VENV": os.environ.get("RRSI_CODING_VENV",
                                                   str((HERE / ".venv").resolve())),
+               "RRSI_CODING_GUARD": str(HERE / "scripts" / "guard_disk.sh"),
                "MODEL": POLICY_MODEL}
         log = runs_dir / "logs" / f"{log_prefix or job}.log"
         log.parent.mkdir(parents=True, exist_ok=True)

@@ -16,7 +16,7 @@
  "w_n": 0.5,
  "n_prune": 4,
  "repair_rounds": 5,
- "invalid_missing_frac": 0.2,
+ "invalid_missing_frac": 0.0,
  "n_fail_traces": 30,
  "n_success_traces": 6,
  "eval_parallel": 1,
@@ -24,7 +24,7 @@
  "policy_label": "Claude Opus 4.8",
  "dataset": "terminal-bench/terminal-bench-2-1",
  "ood_dataset": "swe-bench/swe-bench-verified",
- "concurrency": 4,
+  "concurrency": 4,
  "smoke_tasks": [
   "extract-elf",
   "fix-git"

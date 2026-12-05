@@ -24,7 +24,10 @@ def test_coding_subset_filters_harbor(monkeypatch, tmp_path):
     assert domain.evolve_ids() == ["fix-git", "extract-elf"]
     assert cmd[-4:] == ["-i", "terminal-bench/fix-git", "-i",
                         "terminal-bench/extract-elf"]
+    assert cmd[0] == str(adapter.HERE / "scripts" / "run_eval.sh")
     assert kwargs["env"]["MODEL"] == adapter.POLICY_MODEL
+    assert kwargs["env"]["RRSI_CODING_ROOT"] == str(tmp_path / "domains" / "coding")
+    assert kwargs["env"]["RRSI_CODING_GUARD"] == str(adapter.HERE / "scripts" / "guard_disk.sh")
 
 
 def test_cancelled_job_resumes_without_losing_completed_trials(monkeypatch, tmp_path):

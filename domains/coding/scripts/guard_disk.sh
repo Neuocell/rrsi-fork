@@ -96,7 +96,9 @@ fi
 
 while pid="$(job_pid)" && [[ -n "$pid" ]]; do
   free_bytes="$(available_bytes)"
-  if ((free_bytes < reclaim_bytes)); then
+  # Later candidates reuse the same task images. Automatic removal turns a
+  # transient registry outage into missing trials, so reclaim only by opt-in.
+  if ((free_bytes < reclaim_bytes)) && [[ "${RRSI_GUARD_ALLOW_RECLAIM:-0}" == 1 ]]; then
     reclaim_finished_images
     free_bytes="$(available_bytes)"
   fi

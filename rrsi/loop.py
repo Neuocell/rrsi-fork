@@ -295,11 +295,21 @@ class Run:
             cands.append(self._draft(t, vid, rdir, report, digests, traces, inc_ev,
                                      budget, explore, reserved, prune, hist_rows,
                                      skill_md, patterns_md))
+        smoke_infra = [c.variant for c in cands if c.gate_failure == "smoke_fail" and
+                       any(marker in c.detail for marker in
+                           ("Docker compose command failed", "no space left on device"))]
+        if smoke_infra:
+            raise SystemExit(f"round {t} smoke infrastructure failure: {smoke_infra}; "
+                             "candidate adjudication skipped")
 
         # 5) Evaluate(H', D_evolve, k) for the screened set, in parallel
         live = [c for c in cands if c.gate_failure is None]
         with ThreadPoolExecutor(max_workers=max(1, cfg.eval_parallel)) as ex:
             list(ex.map(lambda c: self._evaluate(t, c, rdir, ids), live))
+        invalid = [c.variant for c in live if c.ev is None or c.ev.missing]
+        if invalid:
+            raise SystemExit(f"round {t} has incomplete candidate evaluations: {invalid}; "
+                             "resume this round after repairing infrastructure")
 
         # 6) Algorithm 2: admissibility, argmax, S*, history
         counts = self.history.incumbent_component_counts()
@@ -428,6 +438,7 @@ class Run:
         d = self.domain
         rdir = self.runs / f"r{t}"
         ids = d.evolve_ids()
+        incomplete = []
         for vdir in sorted(p for p in rdir.iterdir() if p.is_dir() and len(p.name) == 1):
             if variants and vdir.name not in variants:
                 continue
@@ -435,6 +446,7 @@ class Run:
                     if (vdir / "prep.json").exists() else {})
             if not prep.get("commit") or not G.branch_exists(self.repo, prep.get("branch", "")):
                 log(d.name, f"r{t}{vdir.name}: no committed candidate to re-evaluate")
+                incomplete.append(vdir.name)
                 continue
             (vdir / "eval.json").unlink(missing_ok=True)
             wt = self.wt_root / f"r{t}{vdir.name}"
@@ -446,7 +458,12 @@ class Run:
             log(d.name, f"r{t}{vdir.name}: re-evaluated -> "
                 + (f"S={c.ev.S:.4f} C={c.ev.C} missing={c.ev.missing}" if c.ev else
                    f"{c.gate_failure}: {c.detail}"))
+            if c.ev is None or c.ev.missing:
+                incomplete.append(vdir.name)
             G.worktree_remove(self.repo, wt)
+        if incomplete:
+            raise SystemExit(f"round {t} still has incomplete candidate evaluations: "
+                             f"{incomplete}; adjudication skipped")
         self.readjudicate(t)
 
     # ------------------------------------------------------------ helpers --
