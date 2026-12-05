@@ -21,3 +21,4 @@ domains/workspace/data/split_workspace.json
 EngDesign/
 domains/eng/data/frontier_manifest.json
 domains/eng/data/engdesign_v1/
+runs_*/

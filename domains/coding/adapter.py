@@ -221,6 +221,9 @@ class CodingDomain(Domain):
                 jdir.rename(stale)
                 print(f"[coding] job {job} has no resumable Harbor state; moved to "
                       f"{stale.name} and re-running", flush=True)
+        if os.environ.get("RRSI_SKIP_NET_PRUNE") != "1":
+            subprocess.run(["docker", "network", "prune", "-f"],
+                           capture_output=True, text=True, timeout=15)
         script = HERE / "scripts" / "run_eval.sh"
         cmd = [str(script), job, dataset, str(k), str(CFG.get("concurrency", 10)),
                "--jobs-dir", str(jobs)]
