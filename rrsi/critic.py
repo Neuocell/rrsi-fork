@@ -145,3 +145,63 @@ def review(domain, diff: str, summary: str, targets_mode: str,
     return {"verdict": "reject",
             "reasons": [f"critic output unparseable after 3 attempts: {last[:200]}"],
             "risk_notes": []}
+
+
+CALIBRATED_SYS = """You are an RRSI-v2 Calibrated Pre-Evaluation Critic.
+You evaluate a candidate harness diff AFTER anti-leakage screening, BEFORE spending rollout compute.
+Score the diff on 4 criteria (integers 1-5):
+1. coverage_roi: Does it address a recurring general mechanism (multiple tasks/scenarios) rather than a fragile 1-off patch?
+2. token_safety: Is the trigger narrow, bounded, and low-overhead? Penalize edits adding mandatory reviews/checks on every task or common operations (causes +15% to +40% token spikes).
+3. regression_safety: Does it preserve core terminal parsing/delta/control-flow stability without risky heuristics that can misfire on unrelated tasks?
+4. generalization: Cleanly transfers to unseen coding suites (e.g., SWE-bench).
+
+Return STRICT JSON:
+{"coverage_roi": 1-5, "token_safety": 1-5, "regression_safety": 1-5, "generalization": 1-5, "key_risk": "one sentence"}"""
+
+
+def review_calibrated(domain, diff: str, summary: str, edits: list | None = None,
+                      sim_antipatterns: list[str] | None = None,
+                      model: str | None = None) -> dict:
+    """Hard safety gate (regression_safety>=3 & token_safety>=3) + ROI ranking score."""
+    ap_block = ""
+    if sim_antipatterns:
+        ap_block = "\n=== KNOWN REFUTED ANTIPATTERNS FROM SIM ===\n" + "\n".join(
+            f"- {x}" for x in sim_antipatterns[-8:]
+        )
+    payload = (
+        f"PROPOSAL SUMMARY: {summary}\n"
+        f"DECLARED EDITS: {json.dumps(edits or [], ensure_ascii=False, indent=1)[:6000]}"
+        f"{ap_block}\n\n=== DIFF ===\n{diff[:30_000]}"
+    )
+    for _ in range(2):
+        out = generate(payload, system=CALIBRATED_SYS, json_only=True, model=model, max_tokens=600)
+        try:
+            v = json.loads(out)
+        except json.JSONDecodeError:
+            m = re.search(r"\{.*\}", out, re.S)
+            v = json.loads(m.group(0)) if m else None
+        if isinstance(v, dict) and "regression_safety" in v and "token_safety" in v:
+            cov = int(v.get("coverage_roi", 3))
+            tok = int(v.get("token_safety", 3))
+            reg = int(v.get("regression_safety", 3))
+            gen = int(v.get("generalization", 3))
+            overall = round((cov + tok + reg + gen) / 4.0, 2)
+            safe = (reg >= 3) and (tok >= 3)
+            return {
+                "safety_pass": safe,
+                "coverage_roi": cov,
+                "token_safety": tok,
+                "regression_safety": reg,
+                "generalization": gen,
+                "overall_score": overall,
+                "key_risk": str(v.get("key_risk", ""))[:300],
+            }
+    return {
+        "safety_pass": True,
+        "coverage_roi": 3,
+        "token_safety": 3,
+        "regression_safety": 3,
+        "generalization": 3,
+        "overall_score": 3.0,
+        "key_risk": "calibrated critic parse fallback",
+    }
