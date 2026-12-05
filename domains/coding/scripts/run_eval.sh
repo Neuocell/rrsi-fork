@@ -59,6 +59,11 @@ VERIFIER_ENV=(
   --verifier-env 'UV_CONCURRENT_DOWNLOADS=4'
 )
 
+# Reclaim empty (0-container) Docker bridge networks to stay under the 31-network pool limit.
+if [ "${RRSI_SKIP_NET_PRUNE:-0}" != "1" ]; then
+  docker network prune -f >/dev/null 2>&1 || true
+fi
+
 # Keep the guard attached to this Harbor PID across exec, including fresh jobs.
 GUARD_SCRIPT="${RRSI_CODING_GUARD:-$REPO/scripts/guard_disk.sh}"
 echo "[coding] disk guard: $GUARD_SCRIPT (min-free ${RRSI_GUARD_MIN_FREE_GB:-8} GiB)"
