@@ -114,3 +114,48 @@ def test_docker_cleanup_skips_trials_still_starting(tmp_path):
     assert "starting__def456__env" not in observed
     assert "rm container-id" in observed
     assert "network rm network-id" in observed
+
+
+def test_reward_file_not_found_is_infra_unless_agent_held_dpkg_lock(tmp_path):
+    exc_res = {"exception_info": {
+        "exception_type": "RewardFileNotFoundError",
+        "exception_message": "No reward file found at .../verifier/reward.txt",
+    }}
+    # Verifier died mid-setup (e.g. apt/uv download) -> infrastructure failure
+    t_setup = tmp_path / "bn-fit-modify__setupcrash"
+    (t_setup / "verifier").mkdir(parents=True)
+    (t_setup / "verifier" / "test-stdout.txt").write_text("Downloaded numpy\nInstalled 12 packages\n")
+    assert adapter.infra_failure(exc_res, t_setup)
+    assert adapter.infra_failure(exc_res)  # backward-compatible without trial_dir
+
+    # Agent left apt holding dpkg lock -> terminal zero, NOT infrastructure
+    t_lock = tmp_path / "pytorch-model-cli__dpkglock"
+    (t_lock / "verifier").mkdir(parents=True)
+    (t_lock / "verifier" / "test-stdout.txt").write_text(
+        "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 42\n"
+    )
+    assert not adapter.infra_failure(exc_res, t_lock)
+
+
+def test_score_skips_infra_dirs_before_truncating_to_k(tmp_path):
+    domain = adapter.CodingDomain()
+    jdir = tmp_path / "runs" / "jobs" / "job1"
+    jdir.mkdir(parents=True)
+    # Alphabetically first dir is an infra failure; second dir is a valid pass.
+    bad = jdir / "fix-git__AAA_bad"
+    bad.mkdir()
+    (bad / "result.json").write_text(json.dumps({
+        "task_name": "terminal-bench/fix-git",
+        "exception_info": {"exception_type": "RewardFileNotFoundError", "exception_message": "missing"},
+    }))
+    good = jdir / "fix-git__ZZZ_good"
+    good.mkdir()
+    (good / "result.json").write_text(json.dumps({
+        "task_name": "terminal-bench/fix-git",
+        "verifier_result": {"rewards": {"reward": 1.0}},
+        "agent_result": {"n_input_tokens": 1000, "n_output_tokens": 500},
+    }))
+    per, extra = domain.score(tmp_path / "runs", "job1", ["fix-git"], 1)
+    assert per["fix-git"].missing == 0
+    assert per["fix-git"].rewards == [1.0]
+    assert extra["total_passes"] == 1

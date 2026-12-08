@@ -84,9 +84,25 @@ _INFRA_EXC = re.compile(r"docker|compose|image|pull|registry|no space left|conne
                         r"daemon|network .* (not found|already exists)", re.I)
 
 
-def infra_failure(result: dict) -> bool:
-    """True when the trial never got a working environment (harbor/docker error),
-    as opposed to the agent timing out or the tests failing."""
+_AGENT_DPKG_LOCK = "Could not get lock /var/lib/dpkg/lock-frontend"
+
+
+def _verifier_hit_agent_dpkg_lock(trial_dir: Path | None) -> bool:
+    if trial_dir is None:
+        return False
+    vout = trial_dir / "verifier" / "test-stdout.txt"
+    if not vout.exists():
+        return False
+    try:
+        return _AGENT_DPKG_LOCK in vout.read_text(errors="replace")
+    except OSError:
+        return False
+
+
+def infra_failure(result: dict, trial_dir: Path | None = None) -> bool:
+    """True when the trial never got a working environment or verifier died before
+    grading (harbor/docker/verifier setup error), as opposed to the agent timing out,
+    holding dpkg locks, or failing tests."""
     e = result.get("exception_info")
     if not e:
         return False
@@ -98,6 +114,8 @@ def infra_failure(result: dict) -> bool:
         return False
     if typ == "RuntimeError" and msg == "dpkg lock remained occupied before verification":
         return False
+    if typ == "RewardFileNotFoundError":
+        return not _verifier_hit_agent_dpkg_lock(trial_dir)
     return bool(_INFRA_EXC.search(msg)) or typ in (
         "CancelledError", "EnvironmentStartTimeoutError", "RuntimeError", "OSError")
 
@@ -181,7 +199,7 @@ class CodingDomain(Domain):
                 result = _load_result(rj.parent)
                 if result is None:
                     continue
-                if infra_failure(result):
+                if infra_failure(result, rj.parent):
                     exc = result.get("exception_info") or {}
                     if isinstance(exc, dict) and exc.get("exception_type"):
                         retry_types.add(str(exc["exception_type"]))
@@ -266,15 +284,18 @@ class CodingDomain(Domain):
         per = {}
         total_pass = 0
         for t in ids:
-            dirs = trials.get(t, [])[:k]
-            rewards, toks = [], []
-            for td in dirs:
+            all_dirs = trials.get(t, [])
+            valid_dirs, rewards, toks = [], [], []
+            for td in all_dirs:
                 res = _load_result(td) or {}
-                if infra_failure(res):
+                if infra_failure(res, td):
                     continue                  # counted as missing below
                 rw = _reward(res)
+                valid_dirs.append(td)
                 rewards.append(rw if rw is not None else 0.0)
                 toks.append(_tokens(res))
+                if len(rewards) >= k:
+                    break
             missing = k - len(rewards)
             rewards += [0.0] * missing
             toks += [None] * missing
@@ -282,7 +303,7 @@ class CodingDomain(Domain):
             total_pass += passes
             per[t] = TaskResult(rewards=rewards, tokens=toks, missing=missing,
                                 extra={"passes": passes,
-                                       "trial_dirs": [str(d) for d in dirs]})
+                                       "trial_dirs": [str(d) for d in valid_dirs]})
         return per, {"total_passes": total_pass, "n_trials": len(ids) * k,
                      "pass_rate": total_pass / max(1, len(ids) * k)}
 
